@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
-import json
+import math
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -25,6 +26,37 @@ if str(SCRIPT_DIR) not in sys.path:
   sys.path.insert(0, str(SCRIPT_DIR))
 
 import ols_utils  # pylint: disable=wrong-import-position
+
+
+_ASCII_DIGITS_RE = re.compile(r"[0-9]+")
+
+
+def _parse_count(val: Any) -> int | None:
+  """Parses a non-negative integer count without coercing booleans or non-finite floats."""
+  if isinstance(val, bool) or val is None:
+    return None
+  if isinstance(val, int):
+    return val if val >= 0 else None
+  if isinstance(val, float):
+    return int(val) if math.isfinite(val) and val.is_integer() and val >= 0 else None
+  if isinstance(val, str):
+    stripped = val.strip()
+    if _ASCII_DIGITS_RE.fullmatch(stripped):
+      return int(stripped)
+  return None
+
+
+def _first_text(val: Any) -> str:
+  """Extracts the first non-empty scalar string from a string or list."""
+  if isinstance(val, str):
+    return val.strip()
+  if isinstance(val, list):
+    for item in val:
+      if item is not None and not isinstance(item, (dict, list, bool)):
+        text = str(item).strip()
+        if text:
+          return text
+  return ""
 
 
 def profile_ontology(ontology_data: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -57,36 +89,30 @@ def profile_ontology(ontology_data: dict[str, Any] | None) -> dict[str, Any] | N
     }
   else:
     annotations = config.get("annotations")
-    lic_urls = (
-        annotations.get("license", []) if isinstance(annotations, dict) else []
-    )
+    lic_urls = annotations.get("license") if isinstance(annotations, dict) else None
     license_norm = {
         "label": "",
-        "url": str(lic_urls[0]) if lic_urls else "",
+        "url": _first_text(lic_urls),
     }
 
-  raw_roots = ontology_data.get("roots") or []
+  raw_roots = ontology_data.get("roots")
   roots_norm: list[dict[str, Any]] = []
-  for r in raw_roots:
-    if isinstance(r, dict):
-      rid = r.get("obo_id") or ols_utils.iri_to_obo_id(str(r.get("iri") or ""))
-      descs = r.get("description") or []
-      if not rid:
-        continue
-      roots_norm.append({
-          "id": rid,
-          "iri": str(r.get("iri") or ""),
-          "label": str(r.get("label") or rid),
-          "description": str(descs[0]) if descs else "",
-      })
+  if isinstance(raw_roots, list):
+    for r in raw_roots:
+      if isinstance(r, dict):
+        rid = r.get("obo_id") or ols_utils.iri_to_obo_id(str(r.get("iri") or ""))
+        if not rid:
+          continue
+        roots_norm.append({
+            "id": rid,
+            "iri": str(r.get("iri") or ""),
+            "label": str(r.get("label") or rid),
+            "description": _first_text(r.get("description")),
+        })
 
-  def _count(key: str) -> int | None:
-    val = ontology_data.get(key)
-    return int(val) if isinstance(val, (int, float, str)) and str(val).isdigit() else None
-
-  num_terms = _count("numberOfTerms")
-  num_props = _count("numberOfProperties")
-  num_inds = _count("numberOfIndividuals")
+  num_terms = _parse_count(ontology_data.get("numberOfTerms"))
+  num_props = _parse_count(ontology_data.get("numberOfProperties"))
+  num_inds = _parse_count(ontology_data.get("numberOfIndividuals"))
   total_entities = max(1, (num_terms or 0) + (num_props or 0) + (num_inds or 0))
 
   return {
@@ -119,28 +145,25 @@ def profile_repository_stats(stats_data: dict[str, Any] | None) -> dict[str, Any
   if not stats_data or not isinstance(stats_data, dict):
     return None
 
-  top_ontologies_raw = stats_data.get("topOntologiesByClasses") or []
+  top_ontologies_raw = stats_data.get("topOntologiesByClasses")
   top_ontologies: list[dict[str, Any]] = []
-  for item in top_ontologies_raw:
-    if isinstance(item, dict):
-      top_ontologies.append({
-          "ontology_id": str(item.get("ontologyId") or ""),
-          "title": str(item.get("title") or ""),
-          "preferred_prefix": str(item.get("preferredPrefix") or ""),
-          "number_of_classes": int(item.get("numberOfClasses") or 0),
-          "number_of_properties": int(item.get("numberOfProperties") or 0),
-          "number_of_individuals": int(item.get("numberOfIndividuals") or 0),
-      })
-
-  def _count(key: str) -> int | None:
-    val = stats_data.get(key)
-    return int(val) if isinstance(val, (int, float)) else None
+  if isinstance(top_ontologies_raw, list):
+    for item in top_ontologies_raw:
+      if isinstance(item, dict):
+        top_ontologies.append({
+            "ontology_id": str(item.get("ontologyId") or ""),
+            "title": str(item.get("title") or ""),
+            "preferred_prefix": str(item.get("preferredPrefix") or ""),
+            "number_of_classes": _parse_count(item.get("numberOfClasses")) or 0,
+            "number_of_properties": _parse_count(item.get("numberOfProperties")) or 0,
+            "number_of_individuals": _parse_count(item.get("numberOfIndividuals")) or 0,
+        })
 
   profile: dict[str, Any] = {
-      "number_of_ontologies": _count("numberOfOntologies"),
-      "number_of_classes": _count("numberOfClasses"),
-      "number_of_properties": _count("numberOfProperties"),
-      "number_of_individuals": _count("numberOfIndividuals"),
+      "number_of_ontologies": _parse_count(stats_data.get("numberOfOntologies")),
+      "number_of_classes": _parse_count(stats_data.get("numberOfClasses")),
+      "number_of_properties": _parse_count(stats_data.get("numberOfProperties")),
+      "number_of_individuals": _parse_count(stats_data.get("numberOfIndividuals")),
       "last_modified": str(stats_data.get("lastModified") or ""),
   }
   if stats_data.get("version"):
@@ -155,6 +178,10 @@ def build_ontology_visualization_payload(
     stats_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
   """Combines ontology metadata and global repository stats into a unified profile."""
+  if ontology_data is not None and not isinstance(ontology_data, dict):
+    raise ValueError("ontology_data must be a JSON object.")
+  if stats_data is not None and not isinstance(stats_data, dict):
+    raise ValueError("stats_data must be a JSON object.")
   if not ontology_data and not stats_data:
     raise ValueError(
         "Provide at least one of ontology_data or stats_data to profile."
@@ -205,18 +232,10 @@ def main(argv: list[str] | None = None) -> int:
     onto_data = None
     stats_data = None
     if args.ontology_json:
-      p = Path(args.ontology_json)
-      if not p.is_file():
-        raise FileNotFoundError(f"Ontology JSON file not found: {p}")
-      with p.open("r", encoding="utf-8") as handle:
-        onto_data = json.load(handle)
+      onto_data = ols_utils.load_json_object(args.ontology_json, "Ontology JSON")
 
     if args.stats_json:
-      p = Path(args.stats_json)
-      if not p.is_file():
-        raise FileNotFoundError(f"Stats JSON file not found: {p}")
-      with p.open("r", encoding="utf-8") as handle:
-        stats_data = json.load(handle)
+      stats_data = ols_utils.load_json_object(args.stats_json, "Stats JSON")
 
     payload = build_ontology_visualization_payload(
         ontology_data=onto_data, stats_data=stats_data

@@ -54,8 +54,13 @@ def suggest_ols(
       "rows": rows,
       "start": start,
   }
-  if ontology:
-    params["ontology"] = ontology.strip().lower()
+  if ontology is not None:
+    slugs = [item.strip() for item in ontology.split(",") if item.strip()]
+    if not slugs:
+      raise ValueError("--ontology must not be empty or whitespace.")
+    params["ontology"] = ",".join(
+        ols_utils.validate_ontology_slug(s) for s in slugs
+    )
 
   return ols_utils.make_request(
       f"{ols_utils.BASE_URL}/suggest",

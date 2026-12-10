@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -187,10 +189,83 @@ class TestCliEndpoints(unittest.TestCase):
       self.assertIn("window.__OLS_DATA__", html_text)
 
   def test_mock_flag_is_rejected(self) -> None:
-    for module in (search_ols, suggest_ols, get_term, get_property,
-                   get_individual, get_ontology, get_stats):
-      with self.assertRaises(SystemExit):
-        module.build_parser().parse_args(["--mock", "--output", "x.json"])
+    cases = [
+        (search_ols, ["--query", "diabetes", "--mock", "--output", "x.json"]),
+        (suggest_ols, ["--query", "diab", "--mock", "--output", "x.json"]),
+        (get_term, ["--obo_id", "GO:0005634", "--mock", "--output", "x.json"]),
+        (get_property, ["--obo_id", "BFO:0000050", "--mock", "--output", "x.json"]),
+        (get_individual, ["--obo_id", "ENVO:01001571", "--mock", "--output", "x.json"]),
+        (get_ontology, ["--ontology", "go", "--mock", "--output", "x.json"]),
+        (get_stats, ["--mock", "--output", "x.json"]),
+    ]
+    for module, argv in cases:
+      stderr = io.StringIO()
+      with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+        module.build_parser().parse_args(argv)
+      self.assertIn("unrecognized arguments: --mock", stderr.getvalue())
+
+  def test_get_individual_jstree_preserves_list_payload(self) -> None:
+    res = get_individual.get_individual(
+        obo_id="ENVO:01001571", ontology="envo", relations="jstree"
+    )
+    self.assertIn("relations", res)
+    jstree = res["relations"]["jstree"]
+    self.assertIsInstance(jstree, list)
+    self.assertEqual(len(jstree), 1)
+    self.assertEqual(jstree[0]["id"], "n1")
+
+  def test_cli_validation_traversal_iri_conflict_and_relations(self) -> None:
+    # Path traversal in --ontology must fail before any HTTP request
+    with self.assertRaises(ValueError):
+      get_ontology.get_ontology(ontology="../v2/stats")
+    with self.assertRaises(ValueError):
+      get_ontology.get_ontology(ontology="   ")
+    with self.assertRaises(ValueError):
+      get_term.get_term(obo_id="GO:0005634", ontology="../v2/stats")
+    with self.assertRaises(ValueError):
+      get_property.get_property(obo_id="BFO:0000050", ontology="../v2/stats")
+    with self.assertRaises(ValueError):
+      get_individual.get_individual(obo_id="ENVO:01001571", ontology="../v2/stats")
+    with self.assertRaises(ValueError):
+      search_ols.search_ols(query="diabetes", ontology="../v2/stats")
+    with self.assertRaises(ValueError):
+      suggest_ols.suggest_ols(query="diab", ontology="../v2/stats")
+
+    # Non-HTTP --iri, conflicting --obo_id + --iri, and invalid --relations
+    # must fail BEFORE issuing the primary HTTP request.
+    with self.assertRaises(ValueError):
+      get_term.get_term(iri="javascript:alert(1)", ontology="go")
+    with self.assertRaises(ValueError):
+      get_term.get_term(
+          obo_id="GO:0005634", iri="http://purl.obolibrary.org/obo/DOID_9351"
+      )
+    with self.assertRaises(ValueError):
+      get_term.get_term(obo_id="GO:0005634", relations="INVALID_REL")
+    with self.assertRaises(ValueError):
+      get_property.get_property(obo_id="BFO:0000050", ontology="ro", relations="bad")
+    with self.assertRaises(ValueError):
+      get_individual.get_individual(
+          obo_id="ENVO:01001571", ontology="envo", relations="bad"
+      )
+
+    # get_ontology pagination and conflicting --list + --ontology
+    with self.assertRaises(ValueError):
+      get_ontology.get_ontology(list_all=True, page=-1)
+    with self.assertRaises(ValueError):
+      get_ontology.get_ontology(list_all=True, size=0)
+    with self.assertRaises(ValueError):
+      get_ontology.get_ontology(ontology="go", list_all=True)
+
+    # Empty comma-only parent filter fails closed
+    with self.assertRaises(ValueError):
+      search_ols.search_ols(query="diabetes", children_of=", ,")
+
+    self.assertEqual(self.api.requested_urls, [])
+
+    # Duplicate relations are deduplicated so only 1 relation request is made
+    get_term.get_term(obo_id="GO:0005634", relations="parents,parents,parents")
+    parent_calls = [u for u in self.api.requested_urls if u.endswith("/parents")]
+    self.assertEqual(len(parent_calls), 1)
 
   def test_unknown_term_fails_instead_of_substituting(self) -> None:
     with tempfile.TemporaryDirectory() as tmpdir:

@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 import sys
 from typing import Any
@@ -28,11 +27,23 @@ import ols_utils  # pylint: disable=wrong-import-position
 
 def _normalize_parent_filter(val: str | None) -> str | None:
   """Converts an OBO ID or IRI filter value into a canonical IRI string."""
-  if not val or not val.strip():
+  if val is None:
     return None
   items = [item.strip() for item in val.split(",") if item.strip()]
+  if not items:
+    raise ValueError(
+        f"Parent filter '{val}' must contain at least one valid OBO ID or IRI."
+    )
   converted = [ols_utils.obo_id_to_iri(item) for item in items]
   return ",".join(converted)
+
+
+def _normalize_ontology_filter(ontology: str) -> str:
+  """Validates one or more comma-separated ontology slugs."""
+  slugs = [item.strip() for item in ontology.split(",") if item.strip()]
+  if not slugs:
+    raise ValueError("--ontology must not be empty or whitespace.")
+  return ",".join(ols_utils.validate_ontology_slug(s) for s in slugs)
 
 
 def search_ols(
@@ -78,8 +89,8 @@ def search_ols(
       "rows": rows,
       "start": start,
   }
-  if ontology:
-    params["ontology"] = ontology.strip().lower()
+  if ontology is not None:
+    params["ontology"] = _normalize_ontology_filter(ontology)
   if entity_type:
     params["type"] = entity_type.strip().lower()
   if exact:
@@ -90,9 +101,9 @@ def search_ols(
     params["obsoletes"] = True
   if local:
     params["local"] = True
-  if children_of:
+  if children_of is not None:
     params["childrenOf"] = _normalize_parent_filter(children_of)
-  if all_children_of:
+  if all_children_of is not None:
     params["allChildrenOf"] = _normalize_parent_filter(all_children_of)
 
   return ols_utils.make_request(

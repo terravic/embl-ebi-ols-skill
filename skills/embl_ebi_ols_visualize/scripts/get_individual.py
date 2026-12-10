@@ -44,32 +44,25 @@ def get_individual(
   Returns:
     Individual metadata dictionary with optional `relations` block.
   """
-  if not obo_id and not iri:
-    raise ValueError("Provide either --obo_id or --iri to fetch an individual.")
-
-  target_iri = iri.strip() if iri else ols_utils.obo_id_to_iri(str(obo_id))
-  onto_slug = ols_utils.resolve_ontology(obo_id or target_iri, ontology)
+  rel_list = ols_utils.parse_relations(
+      relations, VALID_INDIVIDUAL_RELATIONS, "individual relation"
+  )
+  target_iri, onto_slug = ols_utils.resolve_entity_target(
+      obo_id, iri, ontology, "individual"
+  )
   encoded_iri = ols_utils.double_encode_iri(target_iri)
   base_url = f"{ols_utils.BASE_URL}/ontologies/{onto_slug}/individuals/{encoded_iri}"
 
   ind_data = ols_utils.make_request(base_url)
 
-  if relations:
-    rel_list = (
-        [r.strip() for r in relations.split(",") if r.strip()]
-        if isinstance(relations, str)
-        else [str(r).strip() for r in relations if str(r).strip()]
-    )
-    invalid = [r for r in rel_list if r not in VALID_INDIVIDUAL_RELATIONS]
-    if invalid:
-      raise ValueError(
-          f"Invalid individual relation(s): {', '.join(invalid)}. "
-          f"Supported: {', '.join(VALID_INDIVIDUAL_RELATIONS)}"
-      )
+  if rel_list:
     rel_block: dict[str, Any] = {}
     for rel in rel_list:
       rel_resp = ols_utils.make_request(f"{base_url}/{rel}")
-      rel_block[rel] = ols_utils.extract_embedded_list(rel_resp, "terms")
+      if rel == "jstree":
+        rel_block[rel] = rel_resp
+      else:
+        rel_block[rel] = ols_utils.extract_embedded_list(rel_resp, "terms")
     ind_data["relations"] = rel_block
 
   return ind_data

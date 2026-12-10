@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 from datetime import datetime, timezone
 import html
 import json
@@ -51,22 +52,34 @@ def detect_host_system_theme() -> str:
             ["gsettings", "get", "org.gnome.desktop.interface", gs_key],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=1.5,
             check=False,
         )
       except (OSError, subprocess.SubprocessError):
         break
       if proc.returncode == 0 and proc.stdout.strip():
-        out_lower = proc.stdout.strip().lower()
+        out_lower = proc.stdout.strip().strip("'\"").lower()
         if "dark" in out_lower:
           return "dark"
-        if "light" in out_lower or "default" in out_lower:
+        if "light" in out_lower:
+          return "light"
+        if gs_key == "gtk-theme" and out_lower:
           return "light"
 
     kde_cfg = Path.home() / ".config" / "kdeglobals"
     if kde_cfg.is_file():
-      kde_text = kde_cfg.read_text(encoding="utf-8", errors="ignore").lower()
-      return "dark" if "dark" in kde_text else "light"
+      kde_parser = configparser.ConfigParser(interpolation=None, strict=False)
+      try:
+        kde_raw = kde_cfg.read_text(encoding="utf-8", errors="replace")
+        kde_parser.read_string("[__root__]\n" + kde_raw)
+      except configparser.Error:
+        kde_parser = None
+      if kde_parser is not None:
+        scheme = kde_parser.get("General", "ColorScheme", fallback="").strip().lower()
+        if scheme:
+          return "dark" if "dark" in scheme else "light"
   except Exception:  # pylint: disable=broad-except
     pass
   return "dark"
@@ -147,6 +160,15 @@ def assemble_dashboard_data(
   Only the supplied inputs are used. Missing ontology or stats data stays
   `None` (the dashboard hides those sections) rather than being back-filled.
   """
+  for name, val in (
+      ("term_data", term_data),
+      ("graph_data", graph_data),
+      ("ontology_data", ontology_data),
+      ("stats_data", stats_data),
+  ):
+    if val is not None and not isinstance(val, dict):
+      raise ValueError(f"{name} must be a JSON object, got {type(val).__name__}.")
+
   if not any([term_data, graph_data, ontology_data, stats_data]):
     raise ValueError(
         "At least one input (--term_json, --graph_json, --ontology_json, or --stats_json) is required."
@@ -175,7 +197,10 @@ def assemble_dashboard_data(
   elif term_data:
     merged_term = dict(term_data)
     if graph_data and isinstance(graph_data, dict):
-      merged_term.setdefault("relations", {})["graph"] = graph_data
+      raw_rels = merged_term.get("relations")
+      rels_copy = dict(raw_rels) if isinstance(raw_rels, dict) else {}
+      rels_copy["graph"] = graph_data
+      merged_term["relations"] = rels_copy
     payload = visualize_hierarchy.build_hierarchy_payload(merged_term, title=title)
   elif graph_data:
     raise ValueError(
@@ -218,13 +243,24 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
   target_ontology = html.escape(
       str(target.get("ontology_prefix") or target.get("ontology") or "").upper()
   )
-  target_iri = html.escape(str(target.get("iri") or ""))
+  raw_iri = str(target.get("iri") or "").strip()
+  target_iri_href = (
+      html.escape(raw_iri, quote=True)
+      if raw_iri.lower().startswith(("http://", "https://"))
+      else "#"
+  )
+  target_iri = html.escape(raw_iri, quote=True)
   is_obsolete = bool(target.get("is_obsolete", False))
   status_label = ("Obsolete" if is_obsolete else "Active") if target else ""
   status_class = "status-critical" if is_obsolete else "status-nominal"
 
-  safe_json = json.dumps(dashboard_data, ensure_ascii=False).replace(
-      "</", "<\\/"
+  safe_json = (
+      json.dumps(dashboard_data, ensure_ascii=False)
+      .replace("&", "\\u0026")
+      .replace("<", "\\u003c")
+      .replace(">", "\\u003e")
+      .replace("\u2028", "\\u2028")
+      .replace("\u2029", "\\u2029")
   )
 
   primary_citation_html = html.escape(ols_utils.PRIMARY_CITATION)
@@ -240,7 +276,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
   <title>{page_title}</title>
   <link rel="preconnect" href="https://fonts.bunny.net" />
   <link href="https://fonts.bunny.net/css?family=dm-sans:400,500,600,700|ibm-plex-mono:400,500,600|instrument-serif:400,400i&display=swap" rel="stylesheet" />
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js" crossorigin="anonymous"></script>
   <style>
     /* ==========================================================================
        Typography, theme tokens, and data visualization palette
@@ -761,7 +797,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
       </div>
       <h1 class="hero-title" id="header-title">{target_label}</h1>
       <div class="mono-val" style="font-size:0.73rem; color:var(--text-muted);" id="header-iri-wrap">
-        <a href="{target_iri}" id="header-iri-link" target="_blank" rel="noopener noreferrer" style="color:var(--viz-teal);">{target_iri}</a>
+        <a href="{target_iri_href}" id="header-iri-link" target="_blank" rel="noopener noreferrer" style="color:var(--viz-teal);">{target_iri}</a>
       </div>
     </div>
 
@@ -1031,11 +1067,17 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
       let collapsedTreeIds = new Set();
 
       function escapeHtml(str) {{
-        return String(str || "")
+        return String(str == null ? "" : str)
           .replace(/&/g, "&amp;")
           .replace(/</g, "&lt;")
           .replace(/>/g, "&gt;")
-          .replace(/"/g, "&quot;");
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }}
+
+      function safeHttpUrl(raw) {{
+        const s = String(raw || "").trim();
+        return /^https?:\\/\\//i.test(s) ? s : "";
       }}
 
       const OTHER_RELATION_COLOR = "#78716C";
@@ -1147,8 +1189,8 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         if (nodes.length > 0) {{
           renderDagView(true);
           renderCollapsibleTreeView(true);
-          renderMetricsPanel();
         }}
+        renderMetricsPanel();
       }}
 
       if (mediaQueryList) {{
@@ -1255,7 +1297,14 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         setBadge("header-source", payload.source === "example" ? "Example" : (payload.source === "upload" ? "Uploaded file" : ""));
         document.getElementById("header-title").textContent = targetTerm.label || targetTerm.id || payload.title || "";
         const iriLink = document.getElementById("header-iri-link");
-        iriLink.href = targetTerm.iri || "#";
+        const safeTargetIri = safeHttpUrl(targetTerm.iri);
+        if (safeTargetIri) {{
+          iriLink.href = safeTargetIri;
+          iriLink.style.pointerEvents = "";
+        }} else {{
+          iriLink.removeAttribute("href");
+          iriLink.style.pointerEvents = "none";
+        }}
         iriLink.textContent = targetTerm.iri || "";
         document.getElementById("header-iri-wrap").style.display = targetTerm.iri ? "" : "none";
 
@@ -1294,7 +1343,10 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         document.getElementById("insp-label").textContent = node.label || node.id || "";
         const iriEl = document.getElementById("insp-iri");
         if (node.iri) {{
-          iriEl.innerHTML = '<a href="' + escapeHtml(node.iri) + '" target="_blank" rel="noopener noreferrer" style="color:var(--viz-teal);">' + escapeHtml(node.iri) + '</a>';
+          const safeNodeIri = safeHttpUrl(node.iri);
+          iriEl.innerHTML = safeNodeIri
+            ? '<a href="' + escapeHtml(safeNodeIri) + '" target="_blank" rel="noopener noreferrer" style="color:var(--viz-teal);">' + escapeHtml(node.iri) + '</a>'
+            : escapeHtml(node.iri);
         }} else {{
           iriEl.textContent = "";
         }}
@@ -1303,12 +1355,34 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           node.definition || "No definition recorded.";
 
         const comments = node.comments || (node.id === targetTerm.id ? targetTerm.comments : []) || [];
+        const replacedBy = node.term_replaced_by || (node.id === targetTerm.id ? targetTerm.term_replaced_by : "") || "";
+        const considerList = (node.consider && node.consider.length ? node.consider : (node.id === targetTerm.id ? targetTerm.consider : [])) || [];
         const commentsEl = document.getElementById("insp-comments");
-        if (comments.length > 0) {{
-          commentsEl.innerHTML = comments.map(c => "<div>" + escapeHtml(c) + "</div>").join("");
-        }} else {{
-          commentsEl.innerHTML = "";
+        const commentParts = [];
+        if (replacedBy) {{
+          const safeRep = safeHttpUrl(replacedBy);
+          commentParts.push(
+            '<div><strong>Replaced by:</strong> ' +
+            (safeRep
+              ? '<a href="' + escapeHtml(safeRep) + '" target="_blank" rel="noopener noreferrer" style="color:var(--viz-teal);">' + escapeHtml(replacedBy) + '</a>'
+              : escapeHtml(replacedBy)) +
+            '</div>'
+          );
         }}
+        if (considerList.length > 0) {{
+          commentParts.push(
+            '<div><strong>Consider:</strong> ' +
+            considerList.map(c => {{
+              const safeC = safeHttpUrl(c);
+              return safeC
+                ? '<a href="' + escapeHtml(safeC) + '" target="_blank" rel="noopener noreferrer" style="color:var(--viz-teal);">' + escapeHtml(c) + '</a>'
+                : escapeHtml(c);
+            }}).join(", ") +
+            '</div>'
+          );
+        }}
+        comments.forEach(c => commentParts.push("<div>" + escapeHtml(c) + "</div>"));
+        commentsEl.innerHTML = commentParts.join("");
 
         const rootPaths = Array.isArray(activeData.root_paths) ? activeData.root_paths : [];
         const rootPathEl = document.getElementById("insp-root-path");
@@ -1363,8 +1437,9 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           const xRows = xrefs.map(x => {{
             const ref = escapeHtml([x.database, x.id].filter(Boolean).join(":"));
             const desc = escapeHtml(x.description || "");
-            const link = x.url
-              ? '<a href="' + escapeHtml(x.url) + '" target="_blank" rel="noopener noreferrer" style="color:var(--viz-teal);">' + ref + '</a>'
+            const safeXrefUrl = safeHttpUrl(x.url);
+            const link = safeXrefUrl
+              ? '<a href="' + escapeHtml(safeXrefUrl) + '" target="_blank" rel="noopener noreferrer" style="color:var(--viz-teal);">' + ref + '</a>'
               : ref;
             return "<tr><td>" + link + "</td><td>" + desc + "</td></tr>";
           }}).join("");
@@ -1402,7 +1477,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
             ? "<span class='badge status-critical'>Obsolete</span>"
             : (n.is_target ? "<span class='badge status-nominal'>Target</span>" : (n.is_root ? "<span class='badge status-nominal'>Root</span>" : ""));
           return "<tr>" +
-            "<td><span class='nav-pill' data-focus-id='" + escapeHtml(n.id) + "'>" + escapeHtml(n.id) + "</span></td>" +
+            '<td><span class="nav-pill" data-focus-id="' + escapeHtml(n.id) + '">' + escapeHtml(n.id) + '</span></td>' +
             "<td>" + escapeHtml(n.label) + (roleBadge ? " " + roleBadge : "") + "</td>" +
             "<td>" + Number(n.depth || 0) + "</td>" +
             "</tr>";
@@ -2004,9 +2079,10 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
             ctx3d.restore();
           }});
 
-          // Sort nodes back-to-front by Z depth (Flat solid semantic palette fills, no multi-stop gradients)
-          const sortedProj = [...projectedNodes].sort((a, b) => b.depth - a.depth);
-          sortedProj.forEach(p => {{
+          // Sort nodes back-to-front by Z depth (Flat solid semantic palette fills, no multi-stop gradients).
+          // Sorting `projectedNodes` in place keeps hover/click reverse hit-testing front-to-back.
+          projectedNodes.sort((a, b) => b.depth - a.depth);
+          projectedNodes.forEach(p => {{
             const n = p.ref;
             const matchesSearch = !searchQuery ||
               (n.label || "").toLowerCase().includes(searchQuery) ||
@@ -2379,13 +2455,25 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         return b;
       }}
 
+      function renderD3OfflineFallback(svgEl, viewName) {{
+        if (!svgEl) return;
+        svgEl.innerHTML =
+          '<text x="50%" y="50%" text-anchor="middle" fill="var(--text-muted)" ' +
+          'font-family="DM Sans, system-ui, sans-serif" font-size="13">' +
+          escapeHtml(viewName) + ' requires D3.js (offline — use 3D Network, Data Pipeline, or Corpus Metrics views).' +
+          '</text>';
+      }}
+
       function renderDagView(preserveViewport = false) {{
         const svgEl = document.getElementById("dag-svg");
         const width = svgEl.clientWidth || 860;
         const height = svgEl.clientHeight || 560;
         computeLayeredPositions(preserveViewport);
 
-        if (typeof window.d3 === "undefined") return;
+        if (typeof window.d3 === "undefined") {{
+          renderD3OfflineFallback(svgEl, "2D Hierarchy");
+          return;
+        }}
         const d3 = window.d3;
         const dagSvg = d3.select("#dag-svg");
         dagSvg.selectAll("*").remove();
@@ -2636,7 +2724,10 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
 
       function renderCollapsibleTreeView(preserveViewport = false) {{
         const svgEl = document.getElementById("tree-svg");
-        if (!window.d3) return;
+        if (!window.d3) {{
+          renderD3OfflineFallback(svgEl, "Lineage Tree");
+          return;
+        }}
         const d3 = window.d3;
         const svg = d3.select("#tree-svg");
         svg.selectAll("*").remove();
@@ -2838,32 +2929,105 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         "hierarchicalAncestors", "hierarchicalDescendants"
       ];
       const RELATION_STYLES = {{
-        subClassOf: ["solid", "none", false],
-        part_of: ["dashed", "6,4", true],
-        develops_from: ["dashed", "8,4", true],
-        derives_from: ["dashed", "8,4", true],
-        occurs_in: ["dotted", "3,3", true],
-        located_in: ["dotted", "3,3", true],
-        regulates: ["dotted", "4,3", true],
-        hierarchical: ["dashed", "2,3", true]
+        subClassOf: ["solid", "none", false, "taxonomic", "is_a (subClassOf)"],
+        part_of: ["dashed", "6,4", true, "partonomic", "part_of"],
+        develops_from: ["dashed", "8,4", true, "developmental", "develops_from"],
+        derives_from: ["dashed", "8,4", true, "developmental", "derives_from"],
+        occurs_in: ["dotted", "3,3", true, "spatial", "occurs_in"],
+        located_in: ["dotted", "3,3", true, "spatial", "located_in"],
+        regulates: ["dotted", "4,3", true, "regulatory", "regulates"],
+        hierarchical: ["dashed", "2,3", true, "hierarchical", "hierarchical"]
       }};
       const INVERSE_GRAPH_RELATIONS = new Set(["has_part", "bfo_0000051"]);
+      const EXTERNAL_DB_URL_TEMPLATES = {{
+        MESH: "https://meshb.nlm.nih.gov/record/ui?ui={{id}}",
+        MSH: "https://meshb.nlm.nih.gov/record/ui?ui={{id}}",
+        OMIM: "https://www.omim.org/entry/{{id}}",
+        MIM: "https://www.omim.org/entry/{{id}}",
+        PMID: "https://pubmed.ncbi.nlm.nih.gov/{{id}}/",
+        WIKIPEDIA: "https://en.wikipedia.org/wiki/{{id}}",
+        REACTOME: "https://reactome.org/content/detail/{{id}}",
+        ICD10CM: "https://icd.who.int/browse10/2019/en#/{{id}}",
+        ICD10: "https://icd.who.int/browse10/2019/en#/{{id}}",
+        UMLS: "https://uts.nlm.nih.gov/uts/umls/concept/{{id}}",
+        UMLS_CUI: "https://uts.nlm.nih.gov/uts/umls/concept/{{id}}",
+        SNOMEDCT_US: "https://browser.ihtsdotools.org/?perspective=full&conceptId1={{id}}",
+        MEDDRA: "https://www.meddra.org/"
+      }};
+      const MAX_TREE_DEPTH = 40;
+      const MAX_TREE_NODES = 2000;
+
+      function cmpStr(a, b) {{
+        return a < b ? -1 : (a > b ? 1 : 0);
+      }}
+
+      function cleanScalarText(val) {{
+        if (val == null || typeof val === "object" || typeof val === "boolean") return "";
+        return String(val).trim();
+      }}
+
+      function normalizeOboId(raw) {{
+        const cleaned = String(raw || "").trim();
+        if (!cleaned) return null;
+        let prefix = "";
+        let local = "";
+        if (/^https?:\\/\\//i.test(cleaned)) {{
+          let tail = cleaned.split("?")[0].replace(/[/]+$/, "");
+          if (tail.includes("#")) tail = tail.slice(tail.lastIndexOf("#") + 1);
+          else tail = tail.slice(tail.lastIndexOf("/") + 1);
+          const us = tail.indexOf("_");
+          if (us <= 0) return null;
+          prefix = tail.slice(0, us);
+          local = tail.slice(us + 1);
+        }} else if (cleaned.includes(":")) {{
+          const col = cleaned.indexOf(":");
+          prefix = cleaned.slice(0, col);
+          local = cleaned.slice(col + 1);
+        }} else if (cleaned.split("_").length === 2) {{
+          const parts = cleaned.split("_");
+          prefix = parts[0];
+          local = parts[1];
+        }} else {{
+          return null;
+        }}
+        prefix = prefix.trim().toUpperCase();
+        local = local.trim();
+        if (!prefix || !local || !/^[A-Z][A-Z0-9]*$/.test(prefix) || !/^[A-Za-z0-9._-]+$/.test(local) || local.includes("..")) {{
+          return null;
+        }}
+        return prefix + ":" + local;
+      }}
+
+      function safeOboIri(nid) {{
+        if (nid && nid.includes(":")) {{
+          const norm = normalizeOboId(nid);
+          if (norm) {{
+            const parts = norm.split(":");
+            return "http://purl.obolibrary.org/obo/" + parts[0] + "_" + parts[1];
+          }}
+        }}
+        return nid || "";
+      }}
+
+      function doubleEncodeIri(iri) {{
+        const s = String(iri || "").trim();
+        if (!s) return "";
+        const enc = v => encodeURIComponent(v).replace(/[!'()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+        return enc(enc(s));
+      }}
 
       function iriToOboId(value) {{
         const text = String(value || "").trim();
         if (!text) return null;
-        if (text.startsWith("http://") || text.startsWith("https://")) {{
-          let tail = text.replace(/[/]+$/, "");
-          tail = tail.slice(tail.lastIndexOf("/") + 1);
+        if (/^https?:\\/\\//i.test(text)) {{
+          const norm = normalizeOboId(text);
+          if (norm) return norm;
+          let tail = text.split("?")[0].replace(/[/]+$/, "");
           if (tail.includes("#")) tail = tail.slice(tail.lastIndexOf("#") + 1);
-          const us = tail.indexOf("_");
-          if (us > 0) {{
-            const prefix = tail.slice(0, us);
-            if (/^[A-Za-z]+$/.test(prefix)) return prefix.toUpperCase() + ":" + tail.slice(us + 1);
-          }}
+          else tail = tail.slice(tail.lastIndexOf("/") + 1);
           return tail || null;
         }}
-        return text;
+        return normalizeOboId(text) || text;
       }}
 
       function canonicalNodeId(item) {{
@@ -2874,7 +3038,8 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         if (typeof sf === "string" && sf.includes("_")) {{
           const us = sf.indexOf("_");
           const prefix = sf.slice(0, us);
-          if (/^[A-Za-z]+$/.test(prefix)) return prefix.toUpperCase() + ":" + sf.slice(us + 1);
+          const local = sf.slice(us + 1).trim();
+          if (/^[A-Za-z][A-Za-z0-9]*$/.test(prefix) && local) return prefix.toUpperCase() + ":" + local;
         }}
         const iri = item.iri || item.id;
         return (typeof iri === "string" && iri.trim()) ? iriToOboId(iri) : null;
@@ -2895,42 +3060,101 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
       }}
 
       function extractDefinition(t) {{
-        if (Array.isArray(t.description) && t.description.length) return String(t.description[0]).trim();
-        if (typeof t.description === "string") return t.description.trim();
+        if (Array.isArray(t.description)) {{
+          for (const item of t.description) {{
+            const txt = cleanScalarText(item);
+            if (txt) return txt;
+          }}
+        }} else if (typeof t.description === "string" && t.description.trim()) {{
+          return t.description.trim();
+        }}
         const od = t.obo_definition_citation;
-        if (Array.isArray(od) && od.length && od[0] && od[0].definition) return String(od[0].definition).trim();
+        if (Array.isArray(od)) {{
+          for (const item of od) {{
+            if (item && typeof item === "object") {{
+              const txt = cleanScalarText(item.definition);
+              if (txt) return txt;
+            }}
+          }}
+        }}
         return "";
+      }}
+
+      function extractComments(t) {{
+        const ann = t && t.annotation;
+        if (ann && typeof ann === "object") {{
+          const c = ann.comment;
+          if (Array.isArray(c)) return c.map(cleanScalarText).filter(Boolean);
+          const single = cleanScalarText(c);
+          if (single) return [single];
+        }}
+        return [];
+      }}
+
+      function extractConsider(t) {{
+        const ann = t && t.annotation;
+        if (ann && typeof ann === "object") {{
+          const c = ann.consider;
+          if (Array.isArray(c)) return c.map(cleanScalarText).filter(Boolean);
+          const single = cleanScalarText(c);
+          if (single) return [single];
+        }}
+        return [];
       }}
 
       function extractSynonyms(t) {{
         const out = [];
         const seen = new Set();
         (Array.isArray(t.obo_synonym) ? t.obo_synonym : []).forEach(s => {{
-          if (!s || !s.name) return;
-          const raw = String(s.scope || "").toUpperCase();
+          if (!s || typeof s !== "object") return;
+          const name = cleanScalarText(s.name);
+          if (!name) return;
+          const raw = cleanScalarText(s.scope).toUpperCase();
           const scope = !raw ? "" : raw.includes("EXACT") ? "EXACT" : raw.includes("BROAD") ? "BROAD" : raw.includes("NARROW") ? "NARROW" : "RELATED";
-          const key = String(s.name).toLowerCase() + "|" + scope;
+          const xrefs = [];
+          if (Array.isArray(s.xrefs)) {{
+            s.xrefs.forEach(xr => {{
+              if (xr && typeof xr === "object") {{
+                const combined = [cleanScalarText(xr.database), cleanScalarText(xr.id)].filter(Boolean).join(":");
+                if (combined) xrefs.push(combined);
+              }} else if (typeof xr === "string" && xr.trim()) {{
+                xrefs.push(xr.trim());
+              }}
+            }});
+          }}
+          const key = name.toLowerCase() + "|" + scope;
           if (seen.has(key)) return;
           seen.add(key);
-          out.push({{ name: String(s.name), scope: scope }});
+          out.push({{ name: name, scope: scope, type: s.type == null ? null : s.type, xrefs: xrefs }});
         }});
         (Array.isArray(t.synonyms) ? t.synonyms : []).forEach(name => {{
-          const n = String(name || "").trim();
-          if (n && !out.some(o => o.name.toLowerCase() === n.toLowerCase())) out.push({{ name: n, scope: "" }});
+          const n = cleanScalarText(name);
+          if (n && !out.some(o => o.name.toLowerCase() === n.toLowerCase())) {{
+            out.push({{ name: n, scope: "", type: null, xrefs: [] }});
+          }}
         }});
         return out;
       }}
 
       function extractXrefs(t) {{
         return (Array.isArray(t.obo_xref) ? t.obo_xref : [])
-          .filter(x => x && (x.database || x.id))
-          .map(x => ({{ database: x.database || "", id: x.id || "", description: x.description || "", url: x.url || "" }}));
+          .filter(x => x && typeof x === "object")
+          .map(x => {{
+            const database = cleanScalarText(x.database);
+            const id = cleanScalarText(x.id);
+            if (!database && !id) return null;
+            let url = cleanScalarText(x.url);
+            const tpl = EXTERNAL_DB_URL_TEMPLATES[database.toUpperCase()];
+            if (!url && tpl && id) url = tpl.replace("{{id}}", id);
+            return {{ database: database, id: id, description: cleanScalarText(x.description), url: url }};
+          }})
+          .filter(Boolean);
       }}
 
       function buildHierarchyFromTerm(termData, fileName) {{
         const targetId = canonicalNodeId(termData);
         if (!targetId) throw new Error("The file has no term identifier (obo_id, short_form or iri).");
-        const relations = (termData.relations && typeof termData.relations === "object") ? termData.relations : {{}};
+        const relations = (termData.relations && typeof termData.relations === "object" && !Array.isArray(termData.relations)) ? termData.relations : {{}};
         const relList = key => {{
           const items = relations[key] || termData[key] || [];
           return Array.isArray(items) ? items.filter(i => i && typeof i === "object") : [];
@@ -2942,9 +3166,21 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           const nid = canonicalNodeId(raw);
           if (!nid) return null;
           const prev = nodesById.get(nid);
-          const iri = raw.iri || (prev && prev.iri) || "";
+          const rawIri = (typeof raw.iri === "string" && raw.iri.trim()) ? raw.iri.trim() : "";
+          const iri = rawIri || (prev && prev.iri) || safeOboIri(nid);
           if (iri) iriToId.set(iri, nid);
           iriToId.set(nid, nid);
+          const syns = extractSynonyms(raw);
+          const xrs = extractXrefs(raw);
+          const cmts = extractComments(raw);
+          const cons = extractConsider(raw);
+          let subsets = (prev && prev.subsets) ? [...prev.subsets] : [];
+          if (Array.isArray(raw.in_subset)) {{
+            subsets = raw.in_subset.map(cleanScalarText).filter(Boolean);
+          }} else if (typeof raw.in_subset === "string" && raw.in_subset.trim()) {{
+            subsets = [raw.in_subset.trim()];
+          }}
+          const replacedBy = cleanScalarText(raw.term_replaced_by) || (prev && prev.term_replaced_by) || null;
           nodesById.set(nid, {{
             id: nid,
             iri: iri,
@@ -2954,11 +3190,14 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
             is_target: Boolean(isTarget || (prev && prev.is_target)),
             is_root: Boolean(raw.is_root || (prev && prev.is_root)),
             is_obsolete: Boolean(raw.is_obsolete || (prev && prev.is_obsolete)),
+            term_replaced_by: replacedBy,
+            consider: cons.length ? cons : ((prev && prev.consider) || []),
             depth: 0,
             on_root_path: false,
-            synonyms: extractSynonyms(raw).length ? extractSynonyms(raw) : ((prev && prev.synonyms) || []),
-            xrefs: extractXrefs(raw).length ? extractXrefs(raw) : ((prev && prev.xrefs) || []),
-            comments: (prev && prev.comments) || []
+            synonyms: syns.length ? syns : ((prev && prev.synonyms) || []),
+            xrefs: xrs.length ? xrs : ((prev && prev.xrefs) || []),
+            comments: cmts.length ? cmts : ((prev && prev.comments) || []),
+            subsets: subsets
           }});
           return nid;
         }}
@@ -2966,7 +3205,19 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         registerNode(termData, true);
         RELATION_LIST_KEYS.forEach(k => relList(k).forEach(item => registerNode(item, false)));
         const graphBlock = relations.graph || termData.graph;
-        if (graphBlock && Array.isArray(graphBlock.nodes)) graphBlock.nodes.forEach(n => n && registerNode(n, false));
+        if (graphBlock && typeof graphBlock === "object" && Array.isArray(graphBlock.nodes)) {{
+          graphBlock.nodes.forEach(n => n && typeof n === "object" && registerNode(n, false));
+        }}
+        const lineageRecords = Array.isArray(relations.lineage) ? relations.lineage : [];
+        lineageRecords.forEach(rec => {{
+          if (!rec || typeof rec !== "object") return;
+          registerNode(rec, false);
+          ["parents", "hierarchicalParents"].forEach(k => {{
+            if (Array.isArray(rec[k])) {{
+              rec[k].forEach(item => item && typeof item === "object" && registerNode(item, false));
+            }}
+          }});
+        }});
 
         const edgesByKey = new Map();
         const edgePairs = new Set();
@@ -2978,23 +3229,23 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           const key = src + "|" + tgt + "|" + type;
           if (edgesByKey.has(key)) return;
           edgePairs.add(src + "|" + tgt);
-          const st = RELATION_STYLES[type] || ["dotted", "4,3", true];
+          const st = RELATION_STYLES[type] || ["dotted", "4,3", true, "other", type];
           edgesByKey.set(key, {{
             id: src + "->" + tgt + ":" + type,
             source: src,
             target: tgt,
             type: type,
-            label: type,
+            label: st[4],
             is_hierarchical: st[2],
             on_root_path: false,
-            style: {{ stroke: resolveRelationColor(type), color: resolveRelationColor(type), pattern: st[0], dasharray: st[1] }}
+            style: {{ stroke: resolveRelationColor(type), color: resolveRelationColor(type), pattern: st[0], dasharray: st[1], category: st[3] }}
           }});
         }}
 
         // 1. /graph edges are subject -> object; reverse for top-down display.
-        if (graphBlock && Array.isArray(graphBlock.edges)) {{
+        if (graphBlock && typeof graphBlock === "object" && Array.isArray(graphBlock.edges)) {{
           graphBlock.edges.forEach(ge => {{
-            if (!ge) return;
+            if (!ge || typeof ge !== "object") return;
             const rawLabel = ge.label || ge.uri;
             if (!rawLabel) return;
             const sid = resolveId(String(ge.source || ""));
@@ -3026,33 +3277,53 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           addEdge(targetId, hid, hc.relation_type || (directChildren.has(hid) ? "subClassOf" : null));
         }});
         // 4. Lineage records: each ancestor's own parents.
-        (Array.isArray(relations.lineage) ? relations.lineage : []).forEach(rec => {{
-          if (!rec) return;
+        lineageRecords.forEach(rec => {{
+          if (!rec || typeof rec !== "object") return;
           const childId = resolveId(String(rec.iri || "")) || canonicalNodeId(rec);
           const isa = new Set();
-          (rec.parents || []).forEach(p => {{
+          (Array.isArray(rec.parents) ? rec.parents : []).forEach(p => {{
+            if (!p || typeof p !== "object") return;
             const pid = canonicalNodeId(p);
             if (pid) {{ isa.add(pid); addEdge(pid, childId, p.relation_type || "subClassOf"); }}
           }});
-          (rec.hierarchicalParents || []).forEach(hp => {{
+          (Array.isArray(rec.hierarchicalParents) ? rec.hierarchicalParents : []).forEach(hp => {{
+            if (!hp || typeof hp !== "object") return;
             const hid = canonicalNodeId(hp);
             addEdge(hid, childId, hp.relation_type || (isa.has(hid) ? "subClassOf" : null));
           }});
         }});
 
-        // Drop nodes that no edge connects (no invented links).
-        const edgesList = Array.from(edgesByKey.values());
+        // Keep only the undirected connected component of targetId.
+        const undirectedAdj = new Map();
+        nodesById.forEach((_, id) => undirectedAdj.set(id, new Set()));
+        edgesByKey.forEach(e => {{
+          undirectedAdj.get(e.source).add(e.target);
+          undirectedAdj.get(e.target).add(e.source);
+        }});
         const connected = new Set([targetId]);
-        edgesList.forEach(e => {{ connected.add(e.source); connected.add(e.target); }});
-        const unconnected = Array.from(nodesById.keys()).filter(id => !connected.has(id));
+        const compQueue = [targetId];
+        while (compQueue.length) {{
+          const cur = compQueue.shift();
+          undirectedAdj.get(cur).forEach(nxt => {{
+            if (!connected.has(nxt)) {{ connected.add(nxt); compQueue.push(nxt); }}
+          }});
+        }}
+        const unconnected = Array.from(nodesById.keys()).filter(id => !connected.has(id)).sort(cmpStr);
         unconnected.forEach(id => nodesById.delete(id));
+        const edgesList = Array.from(edgesByKey.values())
+          .filter(e => connected.has(e.source) && connected.has(e.target))
+          .sort((a, b) => cmpStr(a.source, b.source) || cmpStr(a.target, b.target) || cmpStr(a.type, b.type));
 
         const incoming = new Map();
         const outgoing = new Map();
         nodesById.forEach((_, id) => {{ incoming.set(id, []); outgoing.set(id, []); }});
         edgesList.forEach(e => {{ outgoing.get(e.source).push(e.target); incoming.get(e.target).push(e.source); }});
+        nodesById.forEach((_, id) => {{
+          outgoing.set(id, Array.from(new Set(outgoing.get(id))).sort(cmpStr));
+          incoming.set(id, Array.from(new Set(incoming.get(id))).sort(cmpStr));
+        }});
 
-        // Depth via BFS from the target over real edges.
+        // Depth via bidirectional BFS from targetId, plus side-branch propagation.
         const visitedUp = new Set([targetId]);
         let queue = [[targetId, 0]];
         while (queue.length) {{
@@ -3069,9 +3340,21 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
             if (!visitedDown.has(cid) && !visitedUp.has(cid)) {{ visitedDown.add(cid); nodesById.get(cid).depth = d + 1; queue.push([cid, d + 1]); }}
           }});
         }}
+        const assigned = new Set([...visitedUp, ...visitedDown]);
+        const sideQueue = Array.from(assigned).sort((a, b) => (Math.abs(nodesById.get(a).depth) - Math.abs(nodesById.get(b).depth)) || cmpStr(a, b));
+        while (sideQueue.length) {{
+          const cur = sideQueue.shift();
+          const curD = nodesById.get(cur).depth;
+          outgoing.get(cur).forEach(cid => {{
+            if (!assigned.has(cid)) {{ assigned.add(cid); nodesById.get(cid).depth = curD + 1; sideQueue.push(cid); }}
+          }});
+          incoming.get(cur).forEach(pid => {{
+            if (!assigned.has(pid)) {{ assigned.add(pid); nodesById.get(pid).depth = curD - 1; sideQueue.push(pid); }}
+          }});
+        }}
 
         // Top-level nodes and shortest paths down to the target.
-        let tops = Array.from(nodesById.keys()).filter(id => incoming.get(id).length === 0);
+        let tops = Array.from(nodesById.keys()).filter(id => incoming.get(id).length === 0).sort(cmpStr);
         if (!tops.length) tops = [targetId];
         const rootPaths = [];
         const pathPairs = new Set();
@@ -3100,31 +3383,61 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           if (!typeLookup.has(k) || e.type === "subClassOf") typeLookup.set(k, e.type);
         }});
         nodesById.forEach((n, id) => {{
-          n.parents = Array.from(new Set(incoming.get(id))).map(pid => ({{ id: pid, label: nodesById.get(pid).label, relation: typeLookup.get(pid + "|" + id) }}));
-          n.children = Array.from(new Set(outgoing.get(id))).map(cid => ({{ id: cid, label: nodesById.get(cid).label, relation: typeLookup.get(id + "|" + cid) }}));
+          n.parents = incoming.get(id).map(pid => ({{ id: pid, label: nodesById.get(pid).label, relation: typeLookup.get(pid + "|" + id) }}));
+          n.children = outgoing.get(id).map(cid => ({{ id: cid, label: nodesById.get(cid).label, relation: typeLookup.get(id + "|" + cid) }}));
         }});
 
+        let treeNodeCount = 0;
         function buildTree(id, rel, visited, depth) {{
+          treeNodeCount += 1;
           const n = nodesById.get(id);
-          const kids = depth < 12
-            ? Array.from(new Set(outgoing.get(id))).filter(c => !visited.has(c))
-                .sort((a, b) => nodesById.get(a).label.toLowerCase().localeCompare(nodesById.get(b).label.toLowerCase()))
-                .map(c => buildTree(c, typeLookup.get(id + "|" + c), new Set([...visited, c]), depth + 1))
-            : [];
-          return {{ id: id, label: n.label, definition: n.definition, relation_to_parent: rel, is_target: n.is_target, is_root: n.is_root, on_root_path: n.on_root_path, depth: n.depth, children: kids }};
+          const kids = [];
+          if (depth < MAX_TREE_DEPTH) {{
+            const childIds = outgoing.get(id)
+              .filter(c => !visited.has(c))
+              .sort((a, b) => cmpStr(nodesById.get(a).label.toLowerCase(), nodesById.get(b).label.toLowerCase()) || cmpStr(a, b));
+            for (const c of childIds) {{
+              if (treeNodeCount >= MAX_TREE_NODES && !(nodesById.get(c).on_root_path && treeNodeCount < MAX_TREE_NODES * 2)) {{
+                continue;
+              }}
+              kids.push(buildTree(c, typeLookup.get(id + "|" + c), new Set([...visited, c]), depth + 1));
+            }}
+          }}
+          return {{
+            id: id,
+            name: n.label + " (" + id + ")",
+            label: n.label,
+            ontology: n.ontology,
+            definition: n.definition,
+            relation_to_parent: rel,
+            is_target: n.is_target,
+            is_root: n.is_root,
+            is_obsolete: n.is_obsolete,
+            on_root_path: n.on_root_path,
+            depth: n.depth,
+            children: kids
+          }};
         }}
-        const trees = tops
-          .sort((a, b) => nodesById.get(a).label.toLowerCase().localeCompare(nodesById.get(b).label.toLowerCase()))
+        const trees = [...tops]
+          .sort((a, b) => cmpStr(nodesById.get(a).label.toLowerCase(), nodesById.get(b).label.toLowerCase()) || cmpStr(a, b))
           .map(rid => buildTree(rid, "root", new Set([rid]), 0));
 
-        const nodesList = Array.from(nodesById.values()).sort((a, b) => a.depth - b.depth || a.label.localeCompare(b.label));
+        const nodesList = Array.from(nodesById.values()).sort((a, b) => (a.depth - b.depth) || cmpStr(a.label.toLowerCase(), b.label.toLowerCase()) || cmpStr(a.id, b.id));
         const target = nodesById.get(targetId);
         const relationCounts = {{}};
         edgesList.forEach(e => {{ relationCounts[e.type] = (relationCounts[e.type] || 0) + 1; }});
         const rawRelationCounts = {{}};
         RELATION_LIST_KEYS.forEach(k => {{ const arr = relations[k] || termData[k]; if (Array.isArray(arr)) rawRelationCounts[k] = arr.length; }});
-        if (graphBlock) {{ rawRelationCounts.graph_nodes = (graphBlock.nodes || []).length; rawRelationCounts.graph_edges = (graphBlock.edges || []).length; }}
-        const depths = nodesList.map(n => n.depth);
+        if (graphBlock && typeof graphBlock === "object") {{
+          rawRelationCounts.graph_nodes = Array.isArray(graphBlock.nodes) ? graphBlock.nodes.length : 0;
+          rawRelationCounts.graph_edges = Array.isArray(graphBlock.edges) ? graphBlock.edges.length : 0;
+        }}
+        const depths = nodesList.length ? nodesList.map(n => n.depth) : [0];
+        const minDepth = Math.min(...depths);
+        const maxDepth = Math.max(...depths);
+        const ontologySlug = String(termData.ontology_name || (targetId.includes(":") ? targetId.split(":")[0].toLowerCase() : ""));
+        const ontologyPrefix = String(termData.ontology_prefix || target.ontology || ontologySlug.toUpperCase());
+        const isDefining = typeof termData.is_defining_ontology === "boolean" ? termData.is_defining_ontology : null;
 
         return {{
           title: target.label + " (" + targetId + ")",
@@ -3133,29 +3446,40 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           input_summary: {{
             obo_id: targetId,
             iri: target.iri,
-            ontology: termData.ontology_name || "",
-            raw_synonym_count: (termData.synonyms || []).length + (termData.obo_synonym || []).length,
-            raw_xref_count: (termData.obo_xref || []).length,
+            double_encoded_iri: doubleEncodeIri(target.iri),
+            ontology: ontologySlug,
+            ontology_prefix: ontologyPrefix,
+            raw_synonym_count: (Array.isArray(termData.synonyms) ? termData.synonyms.length : 0) + (Array.isArray(termData.obo_synonym) ? termData.obo_synonym.length : 0),
+            raw_xref_count: Array.isArray(termData.obo_xref) ? termData.obo_xref.length : 0,
             raw_relation_counts: rawRelationCounts
           }},
           processing_summary: {{
             normalized_nodes: nodesList.length,
             deduplicated_edges: edgesList.length,
-            min_depth: Math.min(...depths),
-            max_depth: Math.max(...depths),
+            min_depth: minDepth,
+            max_depth: maxDepth,
+            depth_span: (maxDepth - minDepth) + 1,
             shortest_root_paths: rootPaths.length,
             unconnected_nodes: unconnected.length,
-            resolved_xrefs: target.xrefs.filter(x => x.url).length
+            scoped_synonyms: target.synonyms.length,
+            resolved_xrefs: target.xrefs.length,
+            relation_breakdown: relationCounts
           }},
           target_term: {{
             id: targetId,
             iri: target.iri,
+            short_form: termData.short_form || targetId.replace(":", "_"),
             label: target.label,
-            ontology: termData.ontology_name || "",
-            ontology_prefix: termData.ontology_prefix || target.ontology,
+            ontology: ontologySlug,
+            ontology_prefix: ontologyPrefix,
             definition: target.definition,
+            comments: target.comments,
             is_obsolete: target.is_obsolete,
+            term_replaced_by: target.term_replaced_by,
+            consider: target.consider,
+            is_defining_ontology: isDefining,
             is_root: target.is_root,
+            subsets: target.subsets,
             synonyms: target.synonyms,
             xrefs: target.xrefs,
             parents: target.parents,
@@ -3175,7 +3499,9 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
             relation_counts: relationCounts
           }},
           ontology_profile: null,
-          repository_stats: null
+          repository_stats: null,
+          citations: Array.isArray(INITIAL_DATA.citations) ? INITIAL_DATA.citations : [],
+          disclaimer: typeof INITIAL_DATA.disclaimer === "string" ? INITIAL_DATA.disclaimer : ""
         }};
       }}
 
@@ -3214,7 +3540,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         const reader = new FileReader();
         reader.onload = function(evt) {{
           try {{
-            const parsed = JSON.parse(String(evt.target.result || ""));
+            const parsed = JSON.parse(String(evt.target.result || "").replace(/^\\uFEFF/, ""));
             const payload = processUploadedJson(parsed, file.name);
             showUploadError("");
             registerDataset(payload);
@@ -3282,11 +3608,29 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
       // ==========================================================================
       // Server-Sent Events (SSE) Live Streaming & Incremental API
       // ==========================================================================
+      function safeSameOriginSseUrl(raw) {{
+        const s = String(raw || "").trim();
+        if (!s) return "";
+        if (window.location.protocol !== "http:" && window.location.protocol !== "https:") {{
+          return "";
+        }}
+        try {{
+          const resolved = new URL(s, window.location.href);
+          if ((resolved.protocol === "http:" || resolved.protocol === "https:") &&
+              resolved.origin === window.location.origin) {{
+            return resolved.href;
+          }}
+        }} catch (_) {{}}
+        return "";
+      }}
+
       function initLiveSSEStream() {{
         if (typeof window.EventSource === "undefined") return;
         const params = new URLSearchParams(window.location.search || "");
-        const sseUrl = params.get("sse") || params.get("sse_url") ||
-          ((window.location.protocol === "http:" || window.location.protocol === "https:") ? "/events" : "");
+        const requestedSse = params.get("sse") || params.get("sse_url");
+        const sseUrl = requestedSse
+          ? safeSameOriginSseUrl(requestedSse)
+          : safeSameOriginSseUrl("/events");
         if (!sseUrl) return;
 
         try {{
@@ -3346,19 +3690,17 @@ def generate_dashboard(
 ) -> Path:
   """Loads JSON inputs, compiles dashboard data, and writes `dashboard.html`."""
 
-  def _load_optional_json(p: str | Path | None) -> dict[str, Any] | None:
+  def _load_optional_json(
+      p: str | Path | None, label: str
+  ) -> dict[str, Any] | None:
     if not p:
       return None
-    path_obj = Path(p)
-    if not path_obj.is_file():
-      raise FileNotFoundError(f"Input JSON file not found: {path_obj}")
-    with path_obj.open("r", encoding="utf-8") as handle:
-      return json.load(handle)
+    return ols_utils.load_json_object(p, label)
 
-  term_data = _load_optional_json(term_json_path)
-  graph_data = _load_optional_json(graph_json_path)
-  ontology_data = _load_optional_json(ontology_json_path)
-  stats_data = _load_optional_json(stats_json_path)
+  term_data = _load_optional_json(term_json_path, "Term JSON")
+  graph_data = _load_optional_json(graph_json_path, "Graph JSON")
+  ontology_data = _load_optional_json(ontology_json_path, "Ontology JSON")
+  stats_data = _load_optional_json(stats_json_path, "Stats JSON")
 
   dashboard_data = assemble_dashboard_data(
       term_data=term_data,

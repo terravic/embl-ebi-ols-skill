@@ -16,10 +16,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
@@ -167,13 +169,22 @@ class TestSystemPipeline(unittest.TestCase):
         continue
       script = str(script_base / "run_pipeline.py")
       proc = subprocess.run(
-          [sys.executable, script, "--help"], capture_output=True, text=True, check=False
+          [sys.executable, script, "--help"],
+          capture_output=True,
+          text=True,
+          encoding="utf-8",
+          errors="replace",
+          check=False,
       )
       self.assertEqual(proc.returncode, 0, msg=proc.stderr)
       self.assertNotIn("--mock", proc.stdout)
       proc = subprocess.run(
           [sys.executable, script, "--obo_id", "GO:0005634", "--mock", "-o", "unused"],
-          capture_output=True, text=True, check=False,
+          capture_output=True,
+          text=True,
+          encoding="utf-8",
+          errors="replace",
+          check=False,
       )
       self.assertNotEqual(proc.returncode, 0)
 
@@ -252,6 +263,225 @@ class TestSystemPipeline(unittest.TestCase):
         "embl-ebi-ols-visualize | https://www.ebi.ac.uk/ols4/api-docs and https://www.ebi.ac.uk/about/terms-of-use/",
         skill_licenses,
     )
+
+  def test_assemble_dashboard_relations_null_no_mutation_and_bom(self) -> None:
+    orig_rels = {"parents": [{"obo_id": "GO:0043231", "label": "organelle"}]}
+    term_with_rels = {"obo_id": "GO:0005634", "label": "nucleus", "relations": orig_rels}
+    graph_block = {"nodes": [{"obo_id": "GO:0005634"}], "edges": []}
+    generate_dashboard.assemble_dashboard_data(term_data=term_with_rels, graph_data=graph_block)
+    self.assertNotIn("graph", orig_rels)
+
+    term_null_rels = {"obo_id": "GO:0005634", "label": "nucleus", "relations": None}
+    assembled = generate_dashboard.assemble_dashboard_data(
+        term_data=term_null_rels, graph_data=graph_block
+    )
+    self.assertEqual(assembled["target_term"]["id"], "GO:0005634")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      bom_term = Path(tmpdir) / "bom_term.json"
+      bom_term.write_text('{"obo_id": "GO:0005634", "label": "nucleus"}', encoding="utf-8-sig")
+      out_html = Path(tmpdir) / "dash.html"
+      self.assertEqual(
+          generate_dashboard.main(["--term_json", str(bom_term), "-o", str(out_html)]),
+          0,
+      )
+      self.assertTrue(out_html.is_file())
+
+      arr_file = Path(tmpdir) / "array.json"
+      arr_file.write_text("[1, 2, 3]", encoding="utf-8")
+      self.assertEqual(
+          generate_dashboard.main(["--term_json", str(arr_file), "-o", str(Path(tmpdir) / "bad.html")]),
+          1,
+      )
+
+  def test_detect_host_system_theme_gnome_and_kde(self) -> None:
+    def fake_gsettings(cmd, **_kwargs):
+      key = cmd[-1]
+      if key == "color-scheme":
+        return subprocess.CompletedProcess(cmd, 0, stdout="'default'\n", stderr="")
+      return subprocess.CompletedProcess(cmd, 0, stdout="'Adwaita-dark'\n", stderr="")
+
+    with mock.patch.dict(os.environ, {"GTK_THEME": ""}, clear=False), \
+         mock.patch.object(generate_dashboard.subprocess, "run", side_effect=fake_gsettings) as run_mock:
+      self.assertEqual(generate_dashboard.detect_host_system_theme(), "dark")
+      self.assertEqual(run_mock.call_count, 2)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      cfg_dir = Path(tmpdir) / ".config"
+      cfg_dir.mkdir()
+      (cfg_dir / "kdeglobals").write_text(
+          "[General]\nColorScheme=BreezeLight\n[RecentFiles]\nFile1=/home/u/dark_matter.pdf\n",
+          encoding="utf-8",
+      )
+      with mock.patch.dict(os.environ, {"GTK_THEME": ""}, clear=False), \
+           mock.patch.object(generate_dashboard.subprocess, "run", side_effect=FileNotFoundError), \
+           mock.patch.object(generate_dashboard.Path, "home", return_value=Path(tmpdir)):
+        self.assertEqual(generate_dashboard.detect_host_system_theme(), "light")
+
+  @unittest.skipUnless(shutil.which("node"), "node is required for DOM/XSS tests")
+  def test_dashboard_xss_escaping_theme_toggle_and_sse_same_origin(self) -> None:
+    malicious_term = {
+        "obo_id": "GO:0001' onmouseover='alert(1)",
+        "iri": "javascript:alert(1)",
+        "label": "<!--<script>alert(1)</script>\u2028\u2029",
+        "is_obsolete": True,
+        "term_replaced_by": "https://www.ebi.ac.uk/ols4/replaced",
+        "annotation": {"consider": ["GO:0005634", "javascript:alert(3)"]},
+        "obo_xref": [{"database": "TEST", "id": "1", "url": "javascript:alert(2)"}],
+    }
+    dash = generate_dashboard.assemble_dashboard_data(term_data=malicious_term)
+    html_doc = generate_dashboard.render_dashboard_html(dash)
+
+    self.assertNotIn('href="javascript:', html_doc)
+    data_start = html_doc.index("window.__OLS_DATA__ = ") + len("window.__OLS_DATA__ = ")
+    data_end = html_doc.index(";\n  </script>", data_start)
+    embedded_raw = html_doc[data_start:data_end]
+    self.assertNotIn("<!--<script", embedded_raw)
+    self.assertNotIn("</script>", embedded_raw)
+    self.assertNotIn("\u2028", embedded_raw)
+    self.assertNotIn("\u2029", embedded_raw)
+
+    marker = "<!-- Interactive dashboard controller -->\n  <script>\n"
+    js_start = html_doc.index(marker) + len(marker)
+    js_end = html_doc.index("\n  </script>", js_start)
+    js_src = html_doc[js_start:js_end]
+
+    def run_in_dom(payload: dict, location_obj: dict) -> dict:
+      script = (
+          """
+const noop = () => {};
+const elements = new Map();
+function makeEl(id) {
+  const el = {
+    id, style: {}, _attrs: {},
+    classList: { toggle: noop, add: noop, remove: noop },
+    setAttribute(k, v) { this._attrs[k] = String(v); },
+    removeAttribute(k) { delete this._attrs[k]; delete this[k]; },
+    getAttribute(k) { return this._attrs[k] || ""; },
+    addEventListener: noop, appendChild: noop, querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 560 }),
+    getContext: () => ({
+      clearRect: noop, save: noop, restore: noop, beginPath: noop, moveTo: noop,
+      lineTo: noop, stroke: noop, arc: noop, fill: noop, setLineDash: noop,
+      strokeText: noop, fillText: noop
+    }),
+    innerHTML: "", textContent: "", value: ""
+  };
+  elements.set(id, el);
+  return el;
+}
+const sseCalls = [];
+global.EventSource = function(url) {
+  sseCalls.push(url);
+  return { addEventListener: noop, close: noop };
+};
+global.window = {
+  __OLS_DATA__: """
+          + json.dumps(payload)
+          + """,
+  EventSource: global.EventSource,
+  location: """
+          + json.dumps(location_obj)
+          + """,
+  localStorage: { getItem: () => null, setItem: noop },
+  addEventListener: noop
+};
+global.document = {
+  documentElement: { _a: {}, setAttribute(k, v) { this._a[k] = v; }, getAttribute(k) { return this._a[k] || ""; } },
+  getElementById: id => elements.get(id) || makeEl(id),
+  querySelector: () => makeEl("q"),
+  querySelectorAll: () => [],
+  createElement: () => makeEl("c")
+};
+global.requestAnimationFrame = noop;
+"""
+          + js_src
+          + """
+window.__OLS_DASHBOARD_API__.setThemeMode("light");
+const metricsLight = elements.get("metrics-content").innerHTML;
+window.__OLS_DASHBOARD_API__.setThemeMode("dark");
+const metricsDark = elements.get("metrics-content").innerHTML;
+process.stdout.write(JSON.stringify({
+  pipelineHtml: elements.get("pipeline-content").innerHTML,
+  inspIriHtml: elements.get("insp-iri").innerHTML,
+  inspXrefsHtml: elements.get("insp-xrefs").innerHTML,
+  inspCommentsHtml: elements.get("insp-comments").innerHTML,
+  headerHref: elements.get("header-iri-link").href || "",
+  metricsLight,
+  metricsDark,
+  sseCalls
+}));
+"""
+      )
+      with tempfile.TemporaryDirectory() as tmpdir:
+        p = Path(tmpdir) / "dom.js"
+        p.write_text(script, encoding="utf-8")
+        proc = subprocess.run(
+            ["node", str(p)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        return json.loads(proc.stdout)
+
+    # Cross-origin ?sse= must be blocked; XSS attributes & javascript: hrefs sanitized
+    res = run_in_dom(
+        dash,
+        {
+            "protocol": "https:",
+            "href": "https://ols.example/dash.html?sse=https://evil.example/events",
+            "origin": "https://ols.example",
+            "search": "?sse=https://evil.example/events",
+        },
+    )
+    self.assertIn('data-focus-id="GO:0001&#39; onmouseover=&#39;alert(1)"', res["pipelineHtml"])
+    self.assertNotIn("javascript:", res["headerHref"])
+    self.assertNotIn("href=", res["inspIriHtml"])
+    self.assertNotIn("href=", res["inspXrefsHtml"])
+    self.assertIn("Replaced by:", res["inspCommentsHtml"])
+    self.assertIn("Consider:", res["inspCommentsHtml"])
+    self.assertNotIn("href=\"javascript:", res["inspCommentsHtml"])
+    self.assertEqual(res["sseCalls"], [])
+
+    # Same-origin ?sse= path is permitted; ontology-only theme toggle re-renders metrics SVG
+    onto_dash = generate_dashboard.assemble_dashboard_data(
+        ontology_data=json.loads((PROJECT_ROOT / "sample_data" / "ontology_go.json").read_text(encoding="utf-8")),
+        stats_data=json.loads((PROJECT_ROOT / "tests" / "fixtures" / "stats.json").read_text(encoding="utf-8")),
+    )
+    onto_dash["repository_stats"]["top_ontologies"] = [
+        {"ontology_id": "go", "preferred_prefix": "GO", "number_of_classes": 47852}
+    ]
+    res_onto = run_in_dom(
+        onto_dash,
+        {
+            "protocol": "https:",
+            "href": "https://ols.example/dash.html?sse=/stream",
+            "origin": "https://ols.example",
+            "search": "?sse=/stream",
+        },
+    )
+    self.assertEqual(res_onto["sseCalls"], ["https://ols.example/stream"])
+    self.assertIn("#1C1917", res_onto["metricsLight"])
+    self.assertIn("#ECE8E2", res_onto["metricsDark"])
+
+  def test_mirror_parity_and_checked_in_dashboard(self) -> None:
+    mirror_root = PROJECT_ROOT / "skills" / "embl_ebi_ols_visualize"
+    mirrored = [
+        "dashboard.html",
+        "assets/dashboard_schema.json",
+        *[f"scripts/{p.name}" for p in sorted(SCRIPTS_DIR.glob("*.py"))],
+    ]
+    for rel in mirrored:
+      self.assertEqual(
+          (PROJECT_ROOT / rel).read_bytes(),
+          (mirror_root / rel).read_bytes(),
+          msg=f"Mirror out of sync: {rel}",
+      )
+    checked_in = (PROJECT_ROOT / "dashboard.html").read_text(encoding="utf-8")
+    payload = _embedded_payload(checked_in)
+    self.assertEqual(checked_in, generate_dashboard.render_dashboard_html(payload))
 
 
 if __name__ == "__main__":

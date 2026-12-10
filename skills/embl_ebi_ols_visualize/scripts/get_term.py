@@ -26,21 +26,10 @@ import ols_utils  # pylint: disable=wrong-import-position
 
 
 def parse_relations_arg(relations: str | list[str] | None) -> list[str]:
-  """Parses and validates a comma-separated string or list of term relations."""
-  if not relations:
-    return []
-  if isinstance(relations, str):
-    items = [item.strip() for item in relations.split(",") if item.strip()]
-  else:
-    items = [str(item).strip() for item in relations if str(item).strip()]
-
-  invalid = [r for r in items if r not in ols_utils.VALID_TERM_RELATIONS]
-  if invalid:
-    raise ValueError(
-        f"Unsupported relation(s): {', '.join(invalid)}. "
-        f"Supported values: {', '.join(ols_utils.VALID_TERM_RELATIONS)}"
-    )
-  return items
+  """Parses, validates, and deduplicates a comma-separated string or list of term relations."""
+  return ols_utils.parse_relations(
+      relations, ols_utils.VALID_TERM_RELATIONS, "relation"
+  )
 
 
 def get_term(
@@ -68,18 +57,17 @@ def get_term(
     Dictionary containing term details and a `relations` block.
   """
   if roots or preferred_roots:
-    if not ontology and not obo_id:
+    if ontology is None and not obo_id:
       raise ValueError("--ontology is required when --roots or --preferred_roots is set.")
     onto_slug = ols_utils.resolve_ontology(obo_id, ontology)
     sub_endpoint = "preferredRoots" if preferred_roots else "roots"
     url = f"{ols_utils.BASE_URL}/ontologies/{onto_slug}/terms/{sub_endpoint}"
     return ols_utils.make_request(url)
 
-  if not obo_id and not iri:
-    raise ValueError("Provide either --obo_id or --iri to fetch a term.")
-
-  target_iri = iri.strip() if iri else ols_utils.obo_id_to_iri(str(obo_id))
-  onto_slug = ols_utils.resolve_ontology(obo_id or target_iri, ontology)
+  requested_rels = parse_relations_arg(relations)
+  target_iri, onto_slug = ols_utils.resolve_entity_target(
+      obo_id, iri, ontology, "term"
+  )
   encoded_iri = ols_utils.double_encode_iri(target_iri)
   base_term_url = f"{ols_utils.BASE_URL}/ontologies/{onto_slug}/terms/{encoded_iri}"
 
@@ -88,7 +76,6 @@ def get_term(
   if not isinstance(existing_relations, dict):
     existing_relations = {}
 
-  requested_rels = parse_relations_arg(relations)
   if requested_rels:
     fetched_relations: dict[str, Any] = {}
     for rel in requested_rels:

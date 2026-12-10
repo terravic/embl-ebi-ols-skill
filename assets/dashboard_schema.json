@@ -19,7 +19,7 @@
         "ontology_prefix": { "type": "string" },
         "definition": { "type": "string" },
         "is_obsolete": { "type": "boolean" },
-        "is_defining_ontology": { "type": "boolean" },
+        "is_defining_ontology": { "type": ["boolean", "null"] },
         "is_root": { "type": "boolean" },
         "synonyms": { "type": "array" },
         "xrefs": { "type": "array" },

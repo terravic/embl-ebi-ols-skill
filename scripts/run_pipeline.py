@@ -110,6 +110,9 @@ def run_pipeline(
         "Provide at least one of --obo_id, --iri, --query, --ontology, or --stats."
     )
 
+  if ontology is not None:
+    ontology = ols_utils.validate_ontology_slug(ontology)
+
   license_guard_path = ols_utils.verify_license_guard()
   out_dir = Path(output_dir)
   out_dir.mkdir(parents=True, exist_ok=True)
@@ -127,6 +130,8 @@ def run_pipeline(
         resolved_ontology,
         search_payload,
     ) = resolve_query_to_entity(query=query, ontology=ontology)
+    if resolved_iri:
+      resolved_obo_id = None
     search_json_path = ols_utils.write_json_output(
         search_payload, out_dir / "search_results.json"
     )

@@ -13,13 +13,24 @@
 
 from __future__ import annotations
 
+import contextlib
+from datetime import datetime, timedelta, timezone
+import email.message
+from email.utils import format_datetime
+import http.client
+import io
+import logging
+import os
 from pathlib import Path
-import re
+import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
+import urllib.error
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
@@ -31,6 +42,24 @@ import ols_utils  # pylint: disable=wrong-import-position
 
 class TestOlsUtilsUnit(unittest.TestCase):
   """Tests IRI conversion, double encoding, prefix resolution, license guard, and transport."""
+
+  def setUp(self) -> None:
+    self._tmpdir = tempfile.TemporaryDirectory()
+    self.addCleanup(self._tmpdir.cleanup)
+    self._env_patch = mock.patch.dict(
+        os.environ, {"OLS_WORKSPACE_ROOT": self._tmpdir.name}, clear=False
+    )
+    self._env_patch.start()
+    self.addCleanup(self._env_patch.stop)
+    self._cfg_patch = mock.patch.multiple(
+        ols_utils,
+        BASE_URL="https://www.ebi.ac.uk/ols4/api",
+        RATE_LIMIT_DELAY=0.2,
+        DEFAULT_TIMEOUT_SECONDS=30.0,
+        MAX_RETRIES=3,
+    )
+    self._cfg_patch.start()
+    self.addCleanup(self._cfg_patch.stop)
 
   def test_obo_id_to_iri_and_normalization(self) -> None:
     self.assertEqual(
@@ -96,12 +125,259 @@ class TestOlsUtilsUnit(unittest.TestCase):
       )
 
   def test_rate_limit_enforcement(self) -> None:
-    ols_utils._LAST_REQUEST_MONOTONIC = 0.0
-    ols_utils._enforce_rate_limit()
-    t0 = time.monotonic()
-    ols_utils._enforce_rate_limit()
-    elapsed = time.monotonic() - t0
-    self.assertGreaterEqual(elapsed, ols_utils.RATE_LIMIT_DELAY * 0.85)
+    with mock.patch.object(ols_utils, "RATE_LIMIT_DELAY", 0.05):
+      ols_utils._LAST_REQUEST_MONOTONIC = 0.0
+      ols_utils._enforce_rate_limit()
+      t0 = time.monotonic()
+      ols_utils._enforce_rate_limit()
+      elapsed = time.monotonic() - t0
+      self.assertGreaterEqual(elapsed, 0.05 * 0.85)
+
+  def test_rate_limit_thread_safety(self) -> None:
+    timestamps: list[float] = []
+    lock = threading.Lock()
+    barrier = threading.Barrier(4)
+
+    def worker() -> None:
+      barrier.wait()
+      ols_utils._enforce_rate_limit()
+      with lock:
+        timestamps.append(time.monotonic())
+
+    with mock.patch.object(ols_utils, "RATE_LIMIT_DELAY", 0.03):
+      ols_utils._LAST_REQUEST_MONOTONIC = 0.0
+      threads = [threading.Thread(target=worker) for _ in range(4)]
+      for t in threads:
+        t.start()
+      for t in threads:
+        t.join()
+
+    timestamps.sort()
+    self.assertEqual(len(timestamps), 4)
+    self.assertGreaterEqual(timestamps[-1] - timestamps[0], 0.03 * 2.5)
+
+  def test_base_url_scheme_and_ssrf_validation(self) -> None:
+    with mock.patch.object(ols_utils, "BASE_URL", "file:///tmp"):
+      with self.assertRaises(ValueError):
+        ols_utils.make_request("v2/stats")
+
+    with self.assertRaises(ValueError):
+      ols_utils.make_request("file:///etc/passwd")
+    with self.assertRaises(ValueError):
+      ols_utils._http_get("file:///etc/passwd", {})
+    with self.assertRaises(ValueError):
+      ols_utils.make_request("//evil.example/api")
+
+    for bad_scheme in ("file:///etc/passwd", "ftp://example.com/a", "data:application/json,{}"):
+      with self.assertRaises(urllib.error.URLError):
+        ols_utils._HTTP_OPENER.open(bad_scheme)
+
+    seen_urls: list[str] = []
+    with mock.patch.object(ols_utils, "BASE_URL", "HTTPS://www.ebi.ac.uk/ols4/api"), \
+         mock.patch.object(ols_utils, "_http_get", side_effect=lambda u, h: (seen_urls.append(u), {"ok": True})[1]), \
+         mock.patch.object(ols_utils, "RATE_LIMIT_DELAY", 0.0):
+      ols_utils.make_request("v2/stats")
+      ols_utils.make_request("HTTPS://www.ebi.ac.uk/ols4/api/v2/stats")
+    self.assertEqual(
+        seen_urls,
+        [
+            "HTTPS://www.ebi.ac.uk/ols4/api/v2/stats",
+            "HTTPS://www.ebi.ac.uk/ols4/api/v2/stats",
+        ],
+    )
+
+  def test_invalid_env_settings_fail_closed_without_import_crash(self) -> None:
+    for attr, bad_val in (
+        ("RATE_LIMIT_DELAY", "nan"),
+        ("RATE_LIMIT_DELAY", -1.0),
+        ("DEFAULT_TIMEOUT_SECONDS", ""),
+        ("DEFAULT_TIMEOUT_SECONDS", 0.0),
+        ("DEFAULT_TIMEOUT_SECONDS", "inf"),
+        ("MAX_RETRIES", 0),
+        ("MAX_RETRIES", "abc"),
+        ("BASE_URL", ""),
+    ):
+      with mock.patch.object(ols_utils, attr, bad_val):
+        with self.assertRaises(ValueError, msg=f"Expected ValueError for {attr}={bad_val!r}"):
+          ols_utils.make_request("v2/stats")
+
+    hostile_env = dict(os.environ)
+    hostile_env.update({
+        "OLS4_BASE_URL": "file:///etc/passwd",
+        "OLS4_MAX_RETRIES": "abc",
+        "OLS4_TIMEOUT_SECONDS": "",
+        "OLS4_RATE_LIMIT_DELAY": "nan",
+    })
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "run_pipeline.py"), "--help"],
+        env=hostile_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+  def test_workspace_root_env_validation_and_expanduser(self) -> None:
+    for bad in ("", "   "):
+      with mock.patch.dict(os.environ, {"OLS_WORKSPACE_ROOT": bad}, clear=False):
+        with self.assertRaises(ValueError):
+          ols_utils.get_workspace_root()
+    with mock.patch.dict(os.environ, {"OLS_WORKSPACE_ROOT": "~/ols_ws_test"}, clear=False):
+      resolved = ols_utils.get_workspace_root()
+      self.assertEqual(resolved, (Path.home() / "ols_ws_test").resolve())
+
+  def test_obo_iri_ontology_validation_and_traversal_guards(self) -> None:
+    self.assertEqual(
+        ols_utils.normalize_obo_id("HTTP://purl.obolibrary.org/obo/GO_0005634"),
+        "GO:0005634",
+    )
+    self.assertEqual(
+        ols_utils.obo_id_to_iri("HTTP://purl.obolibrary.org/obo/GO_0005634"),
+        "HTTP://purl.obolibrary.org/obo/GO_0005634",
+    )
+    self.assertEqual(
+        ols_utils.iri_to_obo_id(ols_utils.obo_id_to_iri("ICD10CM:E11")),
+        "ICD10CM:E11",
+    )
+    for bad_obo in (
+        "http://purl.obolibrary.org/obo/_123",
+        "http://purl.obolibrary.org/obo/GO_",
+        "GO:../etc/passwd",
+        "GO:0001\nfoo",
+        "javascript:alert(1)",
+    ):
+      with self.assertRaises(ValueError, msg=f"Should reject {bad_obo!r}"):
+        ols_utils.normalize_obo_id(bad_obo)
+
+    for bad_onto in ("../v2/stats", "   ", "", "go/terms", "go?x=1"):
+      with self.assertRaises(ValueError, msg=f"Should reject ontology {bad_onto!r}"):
+        ols_utils.resolve_ontology("GO:0005634", bad_onto)
+
+    with self.assertRaises(ValueError):
+      ols_utils.resolve_entity_target(None, "javascript:alert(1)", "go")
+    with self.assertRaises(ValueError):
+      ols_utils.resolve_entity_target(
+          "GO:0005634", "http://purl.obolibrary.org/obo/DOID_9351", None
+      )
+
+  def test_retry_after_rfc7231_unicode_cap_and_close(self) -> None:
+    self.assertEqual(ols_utils._parse_retry_after("²", 2.0), 2.0)
+    self.assertEqual(
+        ols_utils._parse_retry_after("86400", 1.0),
+        ols_utils.MAX_RETRY_AFTER_SECONDS,
+    )
+    future_hdr = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=12), usegmt=True)
+    parsed_future = ols_utils._parse_retry_after(future_hdr, 1.0)
+    self.assertGreater(parsed_future, 5.0)
+    self.assertLessEqual(parsed_future, 15.0)
+    past_hdr = format_datetime(datetime.now(timezone.utc) - timedelta(seconds=60), usegmt=True)
+    self.assertEqual(ols_utils._parse_retry_after(past_hdr, 1.0), 0.0)
+
+    closed = {"flag": False}
+
+    class TrackedHTTPError(urllib.error.HTTPError):
+      def close(self) -> None:
+        closed["flag"] = True
+        super().close()
+
+    hdrs = email.message.Message()
+    hdrs["Retry-After"] = "²"
+    err = TrackedHTTPError(
+        "https://www.ebi.ac.uk/ols4/api/v2/stats",
+        429,
+        "Too Many Requests",
+        hdrs,
+        io.BytesIO(b""),
+    )
+    calls = {"n": 0}
+
+    def flaky(_url: str, _headers: dict[str, str]) -> dict[str, int]:
+      calls["n"] += 1
+      if calls["n"] == 1:
+        raise err
+      return {"numberOfOntologies": 287}
+
+    sleeps: list[float] = []
+    with mock.patch.object(ols_utils, "_http_get", side_effect=flaky), \
+         mock.patch.object(ols_utils, "RATE_LIMIT_DELAY", 0.0), \
+         mock.patch.object(ols_utils.time, "sleep", side_effect=sleeps.append):
+      res = ols_utils.make_request("v2/stats")
+    self.assertEqual(res["numberOfOntologies"], 287)
+    self.assertTrue(closed["flag"])
+    self.assertEqual(sleeps, [1.0])
+
+  def test_transient_http_client_and_polite_http_retries(self) -> None:
+    for exc_factory in (
+        lambda: http.client.RemoteDisconnected("closed"),
+        lambda: http.client.IncompleteRead(b"part"),
+        lambda: UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"),
+    ):
+      attempts = {"n": 0}
+
+      def flaky(_url: str, _headers: dict[str, str]) -> dict[str, int]:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+          raise exc_factory()
+        return {"ok": 1}
+
+      with mock.patch.object(ols_utils, "_http_get", side_effect=flaky), \
+           mock.patch.object(ols_utils, "RATE_LIMIT_DELAY", 0.0), \
+           mock.patch.object(ols_utils.time, "sleep"):
+        self.assertEqual(ols_utils.make_request("v2/stats"), {"ok": 1})
+      self.assertEqual(attempts["n"], 2)
+
+    class FakePoliteError(Exception):
+      pass
+
+    fake_polite = mock.Mock()
+    fake_polite.get_json.side_effect = FakePoliteError("boom")
+    with mock.patch.object(ols_utils, "HAS_POLITE_HTTP", True), \
+         mock.patch.object(ols_utils, "polite_http", fake_polite), \
+         mock.patch.object(ols_utils, "RATE_LIMIT_DELAY", 0.0), \
+         mock.patch.object(ols_utils, "MAX_RETRIES", 2), \
+         mock.patch.object(ols_utils.time, "sleep"):
+      with self.assertRaises(RuntimeError):
+        ols_utils.make_request("v2/stats")
+    self.assertEqual(fake_polite.get_json.call_count, 2)
+
+  def test_verify_license_guard_single_notice_and_fallback(self) -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+      stderr_buf = io.StringIO()
+      handler = logging.StreamHandler(stderr_buf)
+      ols_utils.LOGGER.addHandler(handler)
+      try:
+        with contextlib.redirect_stderr(stderr_buf):
+          ols_utils.verify_license_guard(workspace_root=tmpdir)
+      finally:
+        ols_utils.LOGGER.removeHandler(handler)
+      self.assertEqual(
+          stderr_buf.getvalue().count("https://www.ebi.ac.uk/ols4/api-docs"), 1
+      )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      lic_dir = Path(tmpdir) / ".licenses"
+      lic_dir.mkdir()
+      fallback = lic_dir / "embl_ebi_ols_LICENSE.txt"
+      fallback.write_text("accepted\n", encoding="utf-8")
+      lic_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
+      try:
+        guard = ols_utils.verify_license_guard(workspace_root=tmpdir)
+        self.assertEqual(guard, fallback)
+      finally:
+        lic_dir.chmod(stat.S_IRWXU)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      ro = Path(tmpdir) / "ro"
+      ro.mkdir()
+      ro.chmod(stat.S_IRUSR | stat.S_IXUSR)
+      try:
+        with self.assertRaises(PermissionError) as ctx:
+          ols_utils.verify_license_guard(workspace_root=ro)
+        self.assertIn("OLS_WORKSPACE_ROOT", str(ctx.exception))
+      finally:
+        ro.chmod(stat.S_IRWXU)
 
   def test_load_example_data(self) -> None:
     nucleus = ols_utils.load_example_data("go_0005634_nucleus.json")

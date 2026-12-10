@@ -186,7 +186,8 @@ User / Agent      run_pipeline.py      ols_utils.py       get_term / search     
 | `--relations` | `get_term.py`, `run_pipeline.py` | Comma-separated String | Hierarchical sub-resources to retrieve: `parents`, `children`, `ancestors`, `descendants`, `hierarchicalParents`, `hierarchicalChildren`, `hierarchicalAncestors`, `hierarchicalDescendants`, `graph`. |
 | `--exact`, `--defining`, `--obsolete`, `--local` | `search_ols.py` | Boolean flags | Search filters controlling exact label/synonym matching, defining ontology isolation, obsolete term inclusion, and local term constraints. |
 | `--childrenOf`, `--allChildrenOf` | `search_ols.py` | String (IRI or OBO ID) | Restricts search results to direct or transitive children of a specified parent term. |
-| `--rows`, `--start` | `search_ols.py`, `suggest_ols.py`, `get_ontology.py` | Integer (`rows >= 1`, `start >= 0`) | Pagination controls for paged HAL endpoints. |
+| `--rows`, `--start` | `search_ols.py`, `suggest_ols.py` | Integer (`rows >= 1`, `start >= 0`) | Pagination controls for search and suggest endpoints. |
+| `--page`, `--size` | `get_ontology.py` | Integer (`page >= 0`, `size >= 1`) | Pagination controls for listing indexed ontologies (`--list`). |
 | `--stats` | `run_pipeline.py` | Boolean flag | Fetches `/ontologies/{id}` and `/v2/stats` to include repository-wide and ontology-level statistical charts in the dashboard. |
 | `--lineage` | `get_term.py` (always on in `run_pipeline.py`) | Boolean flag | Also fetches `/parents` and `/hierarchicalParents` for every ancestor so the full root-to-term lineage is connected by real OLS4 edges. |
 | `--output` / `-o` / `--output_dir` | All CLI scripts | File or Directory Path | Destination relative or local file path (individual scripts) or directory path (`run_pipeline.py`) for generated outputs. |

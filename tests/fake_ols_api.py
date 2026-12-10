@@ -19,11 +19,14 @@ like the real API, instead of substituting other data.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import email.message
 import io
 import json
+import os
 from pathlib import Path
+import tempfile
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -134,12 +137,32 @@ class FakeOlsApi:
     }
 
   # -- router ----------------------------------------------------------------
-  def __call__(self, request_url: str, headers: dict[str, str]) -> dict[str, Any]:
+  def __call__(self, request_url: str, headers: dict[str, str]) -> Any:
     del headers
     self.requested_urls.append(request_url)
     parsed = urllib.parse.urlparse(request_url)
     params = dict(urllib.parse.parse_qsl(parsed.query))
+
+    # Real OLS4 Spring Boot routing requires double-encoded IRIs after
+    # `/terms/`, `/properties/`, or `/individuals/` (except `roots` endpoints).
+    for marker in ("/terms/", "/properties/", "/individuals/"):
+      if marker in parsed.path:
+        seg = parsed.path.split(marker, 1)[1].split("/", 1)[0]
+        if seg not in ("roots", "preferredRoots"):
+          if not seg.lower().startswith(("http%253a%252f%252f", "https%253a%252f%252f")):
+            raise _not_found(request_url)
+
     path = urllib.parse.unquote(urllib.parse.unquote(parsed.path)).rstrip("/")
+
+    if path.endswith("/ontologies/envo/individuals/http://purl.obolibrary.org/obo/ENVO_01001571/jstree"):
+      return [
+          {
+              "id": "n1",
+              "parent": "#",
+              "text": "Australasia Ecoregion",
+              "iri": "http://purl.obolibrary.org/obo/ENVO_01001571",
+          }
+      ]
 
     for key, body in self.recorded.items():
       if path.endswith(key):
@@ -175,12 +198,49 @@ class FakeOlsApi:
     raise _not_found(request_url)
 
 
+class _IsolatedApiPatcher:
+  """Patches OLS4 transport and isolates ambient environment variables."""
+
+  def __init__(self, api: FakeOlsApi) -> None:
+    self._api = api
+    self._stack: contextlib.ExitStack | None = None
+
+  def start(self) -> None:
+    import ols_utils  # pylint: disable=import-outside-toplevel
+
+    if self._stack is not None:
+      return
+    stack = contextlib.ExitStack()
+    tmpdir = stack.enter_context(tempfile.TemporaryDirectory())
+    stack.enter_context(
+        mock.patch.dict(
+            os.environ,
+            {
+                "OLS_WORKSPACE_ROOT": tmpdir,
+                "GTK_THEME": "Adwaita:dark",
+            },
+            clear=False,
+        )
+    )
+    stack.enter_context(
+        mock.patch.multiple(
+            ols_utils,
+            _http_get=mock.Mock(side_effect=self._api),
+            BASE_URL="https://www.ebi.ac.uk/ols4/api",
+            RATE_LIMIT_DELAY=0.0,
+            DEFAULT_TIMEOUT_SECONDS=30.0,
+            MAX_RETRIES=3,
+        )
+    )
+    self._stack = stack
+
+  def stop(self) -> None:
+    if self._stack is not None:
+      self._stack.close()
+      self._stack = None
+
+
 def patch_ols_api() -> tuple[Any, FakeOlsApi]:
   """Returns `(patcher, api)`; start the patcher in setUp and stop it in tearDown."""
-  import ols_utils  # pylint: disable=import-outside-toplevel
-
   api = FakeOlsApi()
-  patcher = mock.patch.multiple(
-      ols_utils, _http_get=mock.Mock(side_effect=api), RATE_LIMIT_DELAY=0.0
-  )
-  return patcher, api
+  return _IsolatedApiPatcher(api), api

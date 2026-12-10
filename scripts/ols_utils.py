@@ -14,11 +14,16 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import http.client
 import json
 import logging
+import math
 import os
 from pathlib import Path
+import re
 import sys
+import threading
 import time
 from typing import Any
 import urllib.error
@@ -41,12 +46,112 @@ if not LOGGER.handlers:
   LOGGER.addHandler(_handler)
   LOGGER.setLevel(logging.INFO)
 
-BASE_URL = os.environ.get(
-    "OLS4_BASE_URL", "https://www.ebi.ac.uk/ols4/api"
-).rstrip("/")
-RATE_LIMIT_DELAY = float(os.environ.get("OLS4_RATE_LIMIT_DELAY", "0.2"))
-DEFAULT_TIMEOUT_SECONDS = float(os.environ.get("OLS4_TIMEOUT_SECONDS", "30.0"))
-MAX_RETRIES = int(os.environ.get("OLS4_MAX_RETRIES", "3"))
+_DEFAULT_BASE_URL = "https://www.ebi.ac.uk/ols4/api"
+MAX_RETRY_AFTER_SECONDS: float = 60.0
+_ONTOLOGY_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
+_OBO_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+_OBO_LOCAL_RE = re.compile(r"[A-Za-z0-9._-]+")
+_ASCII_DIGITS_RE = re.compile(r"[0-9]+")
+
+
+def validate_http_url(url: str, label: str = "URL") -> str:
+  """Validates that `url` is a syntactically valid http:// or https:// URL."""
+  if not isinstance(url, str) or not url.strip():
+    raise ValueError(f"Invalid {label}: must be a non-empty http:// or https:// URL.")
+  cleaned = url.strip()
+  if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+    raise ValueError(
+        f"Invalid {label} '{url}': must not contain whitespace or control characters."
+    )
+  parsed = urllib.parse.urlsplit(cleaned)
+  if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    raise ValueError(
+        f"Invalid {label} '{url}': must use http:// or https:// with a valid host."
+    )
+  return cleaned
+
+
+def validate_ontology_slug(ontology: str) -> str:
+  """Validates and normalizes a single OLS4 ontology slug."""
+  if not isinstance(ontology, str) or not ontology.strip():
+    raise ValueError("Ontology slug must be a non-empty string.")
+  slug = ontology.strip().lower()
+  if not _ONTOLOGY_SLUG_RE.fullmatch(slug):
+    raise ValueError(
+        f"Invalid ontology slug '{ontology}': expected lowercase letters, digits, "
+        "hyphens, or underscores."
+    )
+  return slug
+
+
+def _parse_base_url(raw: Any) -> str:
+  if not isinstance(raw, str):
+    raise ValueError(f"Invalid OLS4_BASE_URL '{raw}': must be an http:// or https:// URL.")
+  return validate_http_url(raw.strip().rstrip("/"), "OLS4_BASE_URL")
+
+
+def _parse_float_setting(
+    val: Any, name: str, *, min_value: float, exclusive_min: bool = False
+) -> float:
+  if isinstance(val, bool):
+    raise ValueError(f"Invalid {name}='{val}': expected a finite number.")
+  try:
+    num = float(val)
+  except (TypeError, ValueError) as exc:
+    raise ValueError(f"Invalid {name}='{val}': expected a finite number.") from exc
+  if not math.isfinite(num) or (
+      num <= min_value if exclusive_min else num < min_value
+  ):
+    op = ">" if exclusive_min else ">="
+    raise ValueError(f"Invalid {name}='{val}': must be finite and {op} {min_value}.")
+  return num
+
+
+def _parse_int_setting(val: Any, name: str, *, min_value: int) -> int:
+  if isinstance(val, bool):
+    raise ValueError(f"Invalid {name}='{val}': expected an integer >= {min_value}.")
+  if isinstance(val, int):
+    num = val
+  elif isinstance(val, str):
+    try:
+      num = int(val.strip())
+    except ValueError as exc:
+      raise ValueError(
+          f"Invalid {name}='{val}': expected an integer >= {min_value}."
+      ) from exc
+  else:
+    raise ValueError(f"Invalid {name}='{val}': expected an integer >= {min_value}.")
+  if num < min_value:
+    raise ValueError(f"Invalid {name}='{val}': must be >= {min_value}.")
+  return num
+
+
+def _init_setting(env_name: str, default: Any, parser: Any) -> Any:
+  raw = os.environ[env_name] if env_name in os.environ else default
+  try:
+    return parser(raw)
+  except ValueError:
+    return raw
+
+
+BASE_URL: Any = _init_setting("OLS4_BASE_URL", _DEFAULT_BASE_URL, _parse_base_url)
+RATE_LIMIT_DELAY: Any = _init_setting(
+    "OLS4_RATE_LIMIT_DELAY",
+    "0.2",
+    lambda v: _parse_float_setting(v, "OLS4_RATE_LIMIT_DELAY", min_value=0.0),
+)
+DEFAULT_TIMEOUT_SECONDS: Any = _init_setting(
+    "OLS4_TIMEOUT_SECONDS",
+    "30.0",
+    lambda v: _parse_float_setting(
+        v, "OLS4_TIMEOUT_SECONDS", min_value=0.0, exclusive_min=True
+    ),
+)
+MAX_RETRIES: Any = _init_setting(
+    "OLS4_MAX_RETRIES",
+    "3",
+    lambda v: _parse_int_setting(v, "OLS4_MAX_RETRIES", min_value=1),
+)
 USER_AGENT = (
     "embl-ebi-ols-visualize/1.0 "
     "(EMBL-EBI-OLS4-Client; +https://www.ebi.ac.uk/ols4/api-docs)"
@@ -115,6 +220,26 @@ SCIENTIFIC_DISCLAIMER = (
 )
 
 _LAST_REQUEST_MONOTONIC: float = 0.0
+_RATE_LIMIT_LOCK = threading.Lock()
+
+
+def _build_http_only_opener() -> urllib.request.OpenerDirector:
+  """Builds a urllib opener restricted strictly to HTTP/HTTPS (no File/FTP/Data handlers)."""
+  opener = urllib.request.OpenerDirector()
+  for handler in (
+      urllib.request.ProxyHandler(),
+      urllib.request.UnknownHandler(),
+      urllib.request.HTTPHandler(),
+      urllib.request.HTTPSHandler(),
+      urllib.request.HTTPDefaultErrorHandler(),
+      urllib.request.HTTPRedirectHandler(),
+      urllib.request.HTTPErrorProcessor(),
+  ):
+    opener.add_handler(handler)
+  return opener
+
+
+_HTTP_OPENER = _build_http_only_opener()
 
 
 def get_skill_root() -> Path:
@@ -125,10 +250,16 @@ def get_skill_root() -> Path:
 def get_workspace_root(explicit_root: str | Path | None = None) -> Path:
   """Resolves the top-level repository workspace root directory."""
   if explicit_root is not None:
-    return Path(explicit_root).resolve()
-  env_root = os.environ.get("OLS_WORKSPACE_ROOT")
-  if env_root:
-    return Path(env_root).resolve()
+    if isinstance(explicit_root, str) and not explicit_root.strip():
+      raise ValueError("Workspace root path must not be empty or whitespace.")
+    return Path(explicit_root).expanduser().resolve()
+  if "OLS_WORKSPACE_ROOT" in os.environ:
+    env_root = os.environ["OLS_WORKSPACE_ROOT"].strip()
+    if not env_root:
+      raise ValueError(
+          "OLS_WORKSPACE_ROOT is set but empty/whitespace; unset it or provide a valid path."
+      )
+    return Path(env_root).expanduser().resolve()
 
   skill_root = get_skill_root()
   # If installed under `<workspace>/skills/embl_ebi_ols_visualize`, step up two levels.
@@ -156,16 +287,22 @@ def verify_license_guard(workspace_root: str | Path | None = None) -> Path:
 
   if primary_guard.is_file() and primary_guard.stat().st_size > 0:
     return primary_guard
+  if fallback_guard.is_file() and fallback_guard.stat().st_size > 0:
+    return fallback_guard
 
   timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
   content = f"{LICENSE_NOTICE_TEXT}\nTimestamp: {timestamp}\n"
 
-  if not fallback_guard.is_file():
-    LOGGER.info(LICENSE_NOTICE_TEXT)
-    print(LICENSE_NOTICE_TEXT, file=sys.stderr)
+  LOGGER.info(LICENSE_NOTICE_TEXT)
 
-  license_dir.mkdir(parents=True, exist_ok=True)
-  primary_guard.write_text(content, encoding="utf-8")
+  try:
+    license_dir.mkdir(parents=True, exist_ok=True)
+    primary_guard.write_text(content, encoding="utf-8")
+  except PermissionError as exc:
+    raise PermissionError(
+        f"Cannot write license guard '{primary_guard}': {exc}. "
+        "Set OLS_WORKSPACE_ROOT to a writable directory."
+    ) from exc
   return primary_guard
 
 
@@ -184,14 +321,14 @@ def normalize_obo_id(obo_id: str) -> str:
   if not obo_id or not obo_id.strip():
     raise ValueError("OBO identifier must be a non-empty string.")
   cleaned = obo_id.strip()
-  if cleaned.startswith(("http://", "https://")):
-    short = cleaned.rstrip("/").rsplit("/", 1)[-1]
-    if "_" in short:
-      prefix, local = short.split("_", 1)
-      return f"{prefix.upper()}:{local}"
-    raise ValueError(f"Cannot extract OBO identifier from IRI: {obo_id}")
-
-  if ":" in cleaned:
+  if cleaned.lower().startswith(("http://", "https://")):
+    validate_http_url(cleaned, "OBO IRI")
+    parsed = urllib.parse.urlsplit(cleaned)
+    tail = parsed.fragment or parsed.path.rstrip("/").rsplit("/", 1)[-1]
+    if "_" not in tail:
+      raise ValueError(f"Cannot extract OBO identifier from IRI: {obo_id}")
+    prefix, local = tail.split("_", 1)
+  elif ":" in cleaned:
     prefix, local = cleaned.split(":", 1)
   elif cleaned.count("_") == 1:
     prefix, local = cleaned.split("_", 1)
@@ -202,7 +339,13 @@ def normalize_obo_id(obo_id: str) -> str:
 
   prefix = prefix.strip().upper()
   local = local.strip()
-  if not prefix or not local or not prefix.isalnum() or ":" in local:
+  if (
+      not prefix
+      or not local
+      or not _OBO_PREFIX_RE.fullmatch(prefix)
+      or not _OBO_LOCAL_RE.fullmatch(local)
+      or ".." in local
+  ):
     raise ValueError(
         f"Invalid OBO ID '{obo_id}'. Both prefix and local ID must be valid and non-empty."
     )
@@ -218,8 +361,8 @@ def obo_id_to_iri(obo_id: str) -> str:
   Returns:
     Canonical OBO Foundry IRI string.
   """
-  if obo_id and obo_id.strip().startswith(("http://", "https://")):
-    return obo_id.strip()
+  if obo_id and obo_id.strip().lower().startswith(("http://", "https://")):
+    return validate_http_url(obo_id, "IRI")
   normalized = normalize_obo_id(obo_id)
   prefix, local = normalized.split(":", 1)
   return f"http://purl.obolibrary.org/obo/{prefix}_{local}"
@@ -230,13 +373,18 @@ def iri_to_obo_id(iri_or_id: str) -> str:
   if not iri_or_id:
     return ""
   text = iri_or_id.strip()
-  if text.startswith(("http://", "https://")):
-    tail = text.rstrip("/").rsplit("/", 1)[-1]
-    if "#" in tail:
-      tail = tail.rsplit("#", 1)[-1]
+  if text.lower().startswith(("http://", "https://")):
+    parsed = urllib.parse.urlsplit(text)
+    tail = parsed.fragment or parsed.path.rstrip("/").rsplit("/", 1)[-1]
     if "_" in tail:
       prefix, local = tail.split("_", 1)
-      if prefix.isalpha():
+      if (
+          prefix
+          and local
+          and _OBO_PREFIX_RE.fullmatch(prefix)
+          and _OBO_LOCAL_RE.fullmatch(local)
+          and ".." not in local
+      ):
         return f"{prefix.upper()}:{local}"
     return tail
   try:
@@ -273,29 +421,111 @@ def resolve_ontology(obo_id: str | None, ontology: str | None = None) -> str:
   Raises:
     ValueError: If ontology cannot be determined from either argument.
   """
-  if ontology and ontology.strip():
-    return ontology.strip().lower()
+  if ontology is not None:
+    return validate_ontology_slug(ontology)
 
   if obo_id and obo_id.strip():
     normalized = normalize_obo_id(obo_id)
     prefix = normalized.split(":", 1)[0].upper()
     if prefix in OBO_PREFIX_TO_ONTOLOGY:
       return OBO_PREFIX_TO_ONTOLOGY[prefix]
-    return prefix.lower()
+    return validate_ontology_slug(prefix.lower())
 
   raise ValueError(
       "Unable to resolve ontology: provide either --ontology or a valid --obo_id."
   )
 
 
+def resolve_entity_target(
+    obo_id: str | None,
+    iri: str | None,
+    ontology: str | None,
+    entity_label: str = "term",
+) -> tuple[str, str]:
+  """Validates and resolves `(target_iri, ontology_slug)` for entity lookups."""
+  if obo_id is not None and not obo_id.strip():
+    raise ValueError("--obo_id must not be empty or whitespace.")
+  if iri is not None and not iri.strip():
+    raise ValueError("--iri must not be empty or whitespace.")
+  has_obo = bool(obo_id)
+  has_iri = bool(iri)
+  if not has_obo and not has_iri:
+    raise ValueError(
+        f"Provide either --obo_id or --iri to fetch a {entity_label}."
+    )
+  if has_iri:
+    target_iri = validate_http_url(str(iri), "IRI")
+    if has_obo:
+      norm_obo = normalize_obo_id(str(obo_id))
+      iri_obo = iri_to_obo_id(target_iri)
+      if iri_obo.upper() != norm_obo.upper():
+        raise ValueError(
+            f"Conflicting --obo_id '{obo_id}' and --iri '{iri}': "
+            "specify only one selector or ensure both refer to the same entity."
+        )
+    onto_slug = resolve_ontology(target_iri, ontology)
+  else:
+    target_iri = obo_id_to_iri(str(obo_id))
+    onto_slug = resolve_ontology(str(obo_id), ontology)
+  return target_iri, onto_slug
+
+
+def parse_relations(
+    relations: str | list[str] | None,
+    valid_relations: tuple[str, ...],
+    label: str = "relation",
+) -> list[str]:
+  """Parses, validates, and deduplicates (preserving order) a relations argument."""
+  if not relations:
+    return []
+  if isinstance(relations, str):
+    items = [item.strip() for item in relations.split(",") if item.strip()]
+  else:
+    items = [str(item).strip() for item in relations if str(item).strip()]
+
+  invalid = [r for r in items if r not in valid_relations]
+  if invalid:
+    raise ValueError(
+        f"Unsupported {label}(s): {', '.join(invalid)}. "
+        f"Supported values: {', '.join(valid_relations)}"
+    )
+  return list(dict.fromkeys(items))
+
+
 def _enforce_rate_limit() -> None:
   """Enforces a minimum delay of `RATE_LIMIT_DELAY` seconds between requests."""
   global _LAST_REQUEST_MONOTONIC
-  now = time.monotonic()
-  elapsed = now - _LAST_REQUEST_MONOTONIC
-  if _LAST_REQUEST_MONOTONIC > 0.0 and elapsed < RATE_LIMIT_DELAY:
-    time.sleep(RATE_LIMIT_DELAY - elapsed)
-  _LAST_REQUEST_MONOTONIC = time.monotonic()
+  delay = _parse_float_setting(
+      RATE_LIMIT_DELAY, "OLS4_RATE_LIMIT_DELAY", min_value=0.0
+  )
+  with _RATE_LIMIT_LOCK:
+    now = time.monotonic()
+    elapsed = now - _LAST_REQUEST_MONOTONIC
+    if _LAST_REQUEST_MONOTONIC > 0.0 and elapsed < delay:
+      time.sleep(delay - elapsed)
+    _LAST_REQUEST_MONOTONIC = time.monotonic()
+
+
+def _parse_retry_after(header_value: str | None, fallback: float) -> float:
+  """Parses an RFC 7231 Retry-After header (delay-seconds or HTTP-date), clamped safely."""
+  if not header_value:
+    return fallback
+  raw = header_value.strip()
+  if not raw:
+    return fallback
+  if _ASCII_DIGITS_RE.fullmatch(raw):
+    delay = float(int(raw))
+    return max(0.0, min(delay, MAX_RETRY_AFTER_SECONDS))
+  try:
+    dt = parsedate_to_datetime(raw)
+  except (TypeError, ValueError, OverflowError):
+    return fallback
+  if dt is None:
+    return fallback
+  if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=timezone.utc)
+  delay = (dt - datetime.now(timezone.utc)).total_seconds()
+  return max(0.0, min(delay, MAX_RETRY_AFTER_SECONDS))
 
 
 EXAMPLE_TERM_FILES: tuple[str, ...] = (
@@ -307,6 +537,20 @@ EXAMPLE_TERM_FILES: tuple[str, ...] = (
 EXAMPLE_ONTOLOGY_FILES: dict[str, str] = {
     "go": "ontology_go.json",
 }
+
+
+def load_json_object(path: str | Path, label: str = "JSON") -> dict[str, Any]:
+  """Loads a UTF-8 (with optional BOM) JSON file and verifies top-level object type."""
+  target = Path(path)
+  if not target.is_file():
+    raise FileNotFoundError(f"{label} file not found: {target}")
+  with target.open("r", encoding="utf-8-sig") as handle:
+    data = json.load(handle)
+  if not isinstance(data, dict):
+    raise ValueError(
+        f"{label} file '{target}' must contain a JSON object, got {type(data).__name__}."
+    )
+  return data
 
 
 def load_example_data(filename: str) -> dict[str, Any]:
@@ -325,20 +569,36 @@ def load_example_data(filename: str) -> dict[str, Any]:
     FileNotFoundError: If the example file does not exist.
   """
   candidate = get_skill_root() / "sample_data" / filename
-  if not candidate.is_file():
-    raise FileNotFoundError(f"Example data file not found: {candidate}")
-  with candidate.open("r", encoding="utf-8") as handle:
-    return json.load(handle)
+  return load_json_object(candidate, "Example data")
 
 
-def _http_get(request_url: str, headers: dict[str, str]) -> dict[str, Any]:
+def _http_get(request_url: str, headers: dict[str, str]) -> Any:
   """Performs a single HTTP GET against the live API and parses JSON."""
+  safe_url = validate_http_url(request_url, "request URL")
+  timeout = _parse_float_setting(
+      DEFAULT_TIMEOUT_SECONDS,
+      "OLS4_TIMEOUT_SECONDS",
+      min_value=0.0,
+      exclusive_min=True,
+  )
   if HAS_POLITE_HTTP and hasattr(polite_http, "get_json"):
-    return polite_http.get_json(  # type: ignore[no-any-return]
-        request_url, headers=headers, timeout=DEFAULT_TIMEOUT_SECONDS
-    )
-  req = urllib.request.Request(request_url, headers=headers, method="GET")
-  with urllib.request.urlopen(req, timeout=DEFAULT_TIMEOUT_SECONDS) as resp:
+    try:
+      return polite_http.get_json(  # type: ignore[no-any-return]
+          safe_url, headers=headers, timeout=timeout
+      )
+    except (
+        urllib.error.HTTPError,
+        urllib.error.URLError,
+        http.client.HTTPException,
+        OSError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+    ):
+      raise
+    except Exception as exc:  # pylint: disable=broad-except
+      raise urllib.error.URLError(f"polite_http request failed: {exc}") from exc
+  req = urllib.request.Request(safe_url, headers=headers, method="GET")
+  with _HTTP_OPENER.open(req, timeout=timeout) as resp:
     raw_bytes = resp.read()
     return json.loads(raw_bytes.decode("utf-8"))
 
@@ -346,7 +606,7 @@ def _http_get(request_url: str, headers: dict[str, str]) -> dict[str, Any]:
 def make_request(
     url: str,
     params: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+) -> Any:
   """Executes a rate-limited, retried HTTP GET request against the OLS4 API.
 
   Args:
@@ -354,17 +614,32 @@ def make_request(
     params: Optional query string parameters.
 
   Returns:
-    Parsed JSON response dictionary.
+    Parsed JSON response object (dict or list).
 
   Raises:
+    ValueError: If URL or environment configuration is invalid.
     RuntimeError: If the HTTP request fails after retries.
   """
-  verify_license_guard()
+  base_url = _parse_base_url(BASE_URL)
+  max_retries = _parse_int_setting(MAX_RETRIES, "OLS4_MAX_RETRIES", min_value=1)
+  _parse_float_setting(
+      DEFAULT_TIMEOUT_SECONDS,
+      "OLS4_TIMEOUT_SECONDS",
+      min_value=0.0,
+      exclusive_min=True,
+  )
+  _parse_float_setting(RATE_LIMIT_DELAY, "OLS4_RATE_LIMIT_DELAY", min_value=0.0)
 
-  if not url.startswith(("http://", "https://")):
-    full_url = f"{BASE_URL}/{url.lstrip('/')}"
+  raw_url = url.strip() if isinstance(url, str) else ""
+  if not raw_url:
+    raise ValueError("Request URL must be a non-empty string.")
+  parsed_url = urllib.parse.urlsplit(raw_url)
+  if parsed_url.scheme or parsed_url.netloc:
+    full_url = validate_http_url(raw_url, "request URL")
   else:
-    full_url = url
+    full_url = validate_http_url(f"{base_url}/{raw_url.lstrip('/')}", "request URL")
+
+  verify_license_guard()
 
   clean_params: dict[str, Any] = {}
   if params:
@@ -388,45 +663,53 @@ def make_request(
   }
 
   last_error: Exception | None = None
-  for attempt in range(1, MAX_RETRIES + 1):
+  for attempt in range(1, max_retries + 1):
     _enforce_rate_limit()
     try:
       return _http_get(request_url, headers)
     except urllib.error.HTTPError as exc:
       last_error = exc
       status = exc.code
-      if status in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES:
-        retry_after = exc.headers.get("Retry-After") if exc.headers else None
-        delay = float(retry_after) if (retry_after and retry_after.isdigit()) else (2 ** (attempt - 1))
+      reason = exc.reason
+      retry_after = exc.headers.get("Retry-After") if exc.headers else None
+      exc.close()
+      if status in (429, 500, 502, 503, 504) and attempt < max_retries:
+        delay = _parse_retry_after(retry_after, float(2 ** (attempt - 1)))
         LOGGER.warning(
             "Transient HTTP %d from %s (attempt %d/%d). Retrying in %.1fs.",
             status,
             request_url,
             attempt,
-            MAX_RETRIES,
+            max_retries,
             delay,
         )
         time.sleep(delay)
         continue
       raise RuntimeError(
-          f"OLS4 API HTTP error {status} for URL '{request_url}': {exc.reason}"
+          f"OLS4 API HTTP error {status} for URL '{request_url}': {reason}"
       ) from exc
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        OSError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+    ) as exc:
       last_error = exc
-      if attempt < MAX_RETRIES:
+      if attempt < max_retries:
         delay = float(2 ** (attempt - 1))
         LOGGER.warning(
             "Request error for %s (attempt %d/%d): %s. Retrying in %.1fs.",
             request_url,
             attempt,
-            MAX_RETRIES,
+            max_retries,
             exc,
             delay,
         )
         time.sleep(delay)
         continue
       raise RuntimeError(
-          f"Failed to query OLS4 API at '{request_url}' after {MAX_RETRIES} attempts: {exc}. "
+          f"Failed to query OLS4 API at '{request_url}' after {max_retries} attempts: {exc}. "
           "Check network access to the EMBL-EBI OLS4 API."
       ) from exc
 

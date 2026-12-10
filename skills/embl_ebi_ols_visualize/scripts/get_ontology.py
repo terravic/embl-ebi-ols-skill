@@ -44,15 +44,23 @@ def get_ontology(
   Returns:
     Ontology metadata dictionary.
   """
-  if list_all or not ontology:
-    if not list_all and not ontology:
-      raise ValueError("Specify either --ontology <slug> or --list.")
+  if list_all and ontology is not None:
+    raise ValueError("Specify either --ontology <slug> or --list, not both.")
+  if page < 0:
+    raise ValueError("--page must be >= 0.")
+  if size < 1:
+    raise ValueError("--size must be >= 1.")
+
+  if list_all:
     return ols_utils.make_request(
         f"{ols_utils.BASE_URL}/ontologies",
         params={"page": page, "size": size},
     )
 
-  slug = ontology.strip().lower()
+  if ontology is None:
+    raise ValueError("Specify either --ontology <slug> or --list.")
+
+  slug = ols_utils.validate_ontology_slug(ontology)
   onto_data = ols_utils.make_request(
       f"{ols_utils.BASE_URL}/ontologies/{slug}",
   )
