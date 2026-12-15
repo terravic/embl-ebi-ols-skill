@@ -25,25 +25,22 @@ if str(SCRIPT_DIR) not in sys.path:
 import ols_utils  # pylint: disable=wrong-import-position
 
 
-def _normalize_parent_filter(val: str | None) -> str | None:
-  """Converts an OBO ID or IRI filter value into a canonical IRI string."""
-  if val is None:
-    return None
-  items = [item.strip() for item in val.split(",") if item.strip()]
+VALID_ENTITY_TYPES: tuple[str, ...] = (
+    "class",
+    "property",
+    "individual",
+    "ontology",
+)
+
+
+def _normalize_parent_filter(raw_filter: str) -> str:
+  """Converts a comma-separated OBO ID or IRI filter value into canonical IRIs."""
+  items = [item.strip() for item in raw_filter.split(",") if item.strip()]
   if not items:
     raise ValueError(
-        f"Parent filter '{val}' must contain at least one valid OBO ID or IRI."
+        f"Parent filter '{raw_filter}' must contain at least one valid OBO ID or IRI."
     )
-  converted = [ols_utils.obo_id_to_iri(item) for item in items]
-  return ",".join(converted)
-
-
-def _normalize_ontology_filter(ontology: str) -> str:
-  """Validates one or more comma-separated ontology slugs."""
-  slugs = [item.strip() for item in ontology.split(",") if item.strip()]
-  if not slugs:
-    raise ValueError("--ontology must not be empty or whitespace.")
-  return ",".join(ols_utils.validate_ontology_slug(s) for s in slugs)
+  return ",".join(ols_utils.obo_id_to_iri(item) for item in items)
 
 
 def search_ols(
@@ -77,20 +74,13 @@ def search_ols(
   Returns:
     OLS4 search response dictionary.
   """
-  if not query or not query.strip():
-    raise ValueError("Search query (--query) must be a non-empty string.")
-  if rows < 1:
-    raise ValueError("--rows must be >= 1.")
-  if start < 0:
-    raise ValueError("--start must be >= 0.")
-
-  params: dict[str, Any] = {
-      "q": query.strip(),
-      "rows": rows,
-      "start": start,
-  }
-  if ontology is not None:
-    params["ontology"] = _normalize_ontology_filter(ontology)
+  params = ols_utils.build_search_params(
+      query,
+      ontology=ontology,
+      rows=rows,
+      start=start,
+      query_label="Search query",
+  )
   if entity_type:
     params["type"] = entity_type.strip().lower()
   if exact:
@@ -127,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
   parser.add_argument(
       "--type",
       dest="entity_type",
-      choices=["class", "property", "individual", "ontology"],
+      choices=list(VALID_ENTITY_TYPES),
       help="Filter by entity type.",
   )
   parser.add_argument(

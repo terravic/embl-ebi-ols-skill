@@ -64,32 +64,23 @@ def get_term(
     url = f"{ols_utils.BASE_URL}/ontologies/{onto_slug}/terms/{sub_endpoint}"
     return ols_utils.make_request(url)
 
-  requested_rels = parse_relations_arg(relations)
-  target_iri, onto_slug = ols_utils.resolve_entity_target(
-      obo_id, iri, ontology, "term"
+  term_data, onto_slug, requested_rels = ols_utils.fetch_entity(
+      endpoint="terms",
+      entity_label="term",
+      valid_relations=ols_utils.VALID_TERM_RELATIONS,
+      embedded_key="terms",
+      raw_relations=("graph",),
+      relation_label="relation",
+      obo_id=obo_id,
+      iri=iri,
+      ontology=ontology,
+      relations=relations,
   )
-  encoded_iri = ols_utils.double_encode_iri(target_iri)
-  base_term_url = f"{ols_utils.BASE_URL}/ontologies/{onto_slug}/terms/{encoded_iri}"
-
-  term_data = ols_utils.make_request(base_term_url)
-  existing_relations = term_data.get("relations", {})
-  if not isinstance(existing_relations, dict):
-    existing_relations = {}
-
-  if requested_rels:
-    fetched_relations: dict[str, Any] = {}
-    for rel in requested_rels:
-      rel_url = f"{base_term_url}/{rel}"
-      rel_resp = ols_utils.make_request(rel_url)
-      if rel == "graph":
-        fetched_relations[rel] = rel_resp
-      else:
-        fetched_relations[rel] = ols_utils.extract_embedded_list(
-            rel_resp, "terms"
-        )
-    term_data["relations"] = fetched_relations
-  else:
-    term_data["relations"] = existing_relations
+  if not requested_rels:
+    existing_relations = term_data.get("relations")
+    term_data["relations"] = (
+        existing_relations if isinstance(existing_relations, dict) else {}
+    )
 
   if lineage:
     term_data["relations"]["lineage"] = fetch_ancestor_lineage(
@@ -115,7 +106,7 @@ def fetch_ancestor_lineage(
     List of `{iri, obo_id, parents, hierarchicalParents}` records.
   """
   seen: set[str] = set()
-  lineage: list[dict[str, Any]] = []
+  ancestors: list[tuple[str, Any]] = []
   for key in ("ancestors", "hierarchicalAncestors"):
     for anc in relations.get(key) or []:
       if not isinstance(anc, dict):
@@ -124,15 +115,19 @@ def fetch_ancestor_lineage(
       if not anc_iri or anc_iri in seen:
         continue
       seen.add(anc_iri)
-      anc_url = (
-          f"{ols_utils.BASE_URL}/ontologies/{onto_slug}/terms/"
-          f"{ols_utils.double_encode_iri(anc_iri)}"
-      )
-      record: dict[str, Any] = {"iri": anc_iri, "obo_id": anc.get("obo_id")}
-      for rel in ("parents", "hierarchicalParents"):
-        resp = ols_utils.make_request(f"{anc_url}/{rel}")
-        record[rel] = ols_utils.extract_embedded_list(resp, "terms")
-      lineage.append(record)
+      ancestors.append((anc_iri, anc.get("obo_id")))
+
+  lineage: list[dict[str, Any]] = []
+  for anc_iri, anc_obo_id in ancestors:
+    anc_url = (
+        f"{ols_utils.BASE_URL}/ontologies/{onto_slug}/terms/"
+        f"{ols_utils.double_encode_iri(anc_iri)}"
+    )
+    record: dict[str, Any] = {"iri": anc_iri, "obo_id": anc_obo_id}
+    for rel in ("parents", "hierarchicalParents"):
+      rel_response = ols_utils.make_request(f"{anc_url}/{rel}")
+      record[rel] = ols_utils.extract_embedded_list(rel_response, "terms")
+    lineage.append(record)
   return lineage
 
 
@@ -224,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
   parser = build_parser()
   args = parser.parse_args(argv)
   try:
-    data = get_term(
+    term_payload = get_term(
         obo_id=args.obo_id,
         iri=args.iri,
         ontology=args.ontology,
@@ -233,9 +228,9 @@ def main(argv: list[str] | None = None) -> int:
         preferred_roots=args.preferred_roots,
         lineage=args.lineage,
     )
-    out_path = ols_utils.write_json_output(data, args.output)
+    out_path = ols_utils.write_json_output(term_payload, args.output)
     if args.summary and not (args.roots or args.preferred_roots):
-      print(format_term_summary(data))
+      print(format_term_summary(term_payload))
     print(f"Term payload saved to {out_path}.")
     return 0
   except Exception as exc:  # pylint: disable=broad-except

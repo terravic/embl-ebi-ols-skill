@@ -42,38 +42,31 @@ def resolve_query_to_entity(
     ontology: str | None = None,
 ) -> tuple[str | None, str | None, str | None, dict[str, Any]]:
   """Resolves a search keyword to `(obo_id, iri, ontology_slug, search_payload)`."""
-  exact_res = search_ols.search_ols(
-      query=query,
-      ontology=ontology,
-      entity_type="class",
-      exact=True,
-      defining=True,
-      rows=10,
-  )
-  docs = exact_res.get("response", {}).get("docs", [])
-  search_payload = exact_res
-
-  if not docs:
-    broad_res = search_ols.search_ols(
+  search_payload: dict[str, Any] = {}
+  matched_docs: list[dict[str, Any]] = []
+  for exact, defining in ((True, True), (False, False)):
+    search_payload = search_ols.search_ols(
         query=query,
         ontology=ontology,
         entity_type="class",
-        exact=False,
-        defining=False,
+        exact=exact,
+        defining=defining,
         rows=10,
     )
-    docs = broad_res.get("response", {}).get("docs", [])
-    search_payload = broad_res
+    matched_docs = search_payload.get("response", {}).get("docs", [])
+    if matched_docs:
+      break
 
-  if not docs:
+  if not matched_docs:
     raise LookupError(
         f"No ontology terms found matching query='{query}'"
         + (f" in ontology='{ontology}'." if ontology else ".")
     )
 
-  # Prefer defining ontology docs when available
-  defining_docs = [d for d in docs if d.get("is_defining_ontology")]
-  top_doc = defining_docs[0] if defining_docs else docs[0]
+  top_doc = next(
+      (doc for doc in matched_docs if doc.get("is_defining_ontology")),
+      matched_docs[0],
+  )
   resolved_obo_id = top_doc.get("obo_id") or ols_utils.iri_to_obo_id(
       str(top_doc.get("iri") or "")
   )
@@ -122,7 +115,6 @@ def run_pipeline(
   resolved_ontology = ontology
   search_json_path: Path | None = None
 
-  # Step 1: Resolve keyword query if `--query` was supplied without `--obo_id` / `--iri`
   if query and not (resolved_obo_id or resolved_iri):
     (
         resolved_obo_id,
@@ -131,17 +123,18 @@ def run_pipeline(
         search_payload,
     ) = resolve_query_to_entity(query=query, ontology=ontology)
     if resolved_iri:
+      # Avoid false-positive OBO/IRI conflict checks when OLS4 returns a non-OBO PURL IRI.
       resolved_obo_id = None
     search_json_path = ols_utils.write_json_output(
         search_payload, out_dir / "search_results.json"
     )
 
+  has_term_target = bool(resolved_obo_id or resolved_iri)
   term_json_path: Path | None = None
   hierarchy_json_path: Path | None = None
   hierarchy_payload: dict[str, Any] | None = None
 
-  # Step 2: Fetch term and requested relations if a term identifier is available
-  if resolved_obo_id or resolved_iri:
+  if has_term_target:
     term_data = get_term.get_term(
         obo_id=resolved_obo_id,
         iri=resolved_iri,
@@ -160,18 +153,14 @@ def run_pipeline(
         hierarchy_payload, out_dir / "hierarchy_graph.json"
     )
 
-  # Step 3: Fetch ontology metadata and global repository statistics if requested
-  # or if running an ontology-level overview without a specific term.
   ontology_json_path: Path | None = None
   stats_json_path: Path | None = None
   ontology_profile_path: Path | None = None
   onto_data: dict[str, Any] | None = None
   stats_data: dict[str, Any] | None = None
+  onto_profile_payload: dict[str, Any] | None = None
 
-  should_fetch_ontology = bool(
-      include_stats or (resolved_ontology and not (resolved_obo_id or resolved_iri))
-  )
-  if should_fetch_ontology and resolved_ontology:
+  if resolved_ontology and (include_stats or not has_term_target):
     onto_data = get_ontology.get_ontology(
         ontology=resolved_ontology, include_roots=True
     )
@@ -179,7 +168,7 @@ def run_pipeline(
         onto_data, out_dir / "ontology.json"
     )
 
-  if include_stats or not (resolved_obo_id or resolved_iri):
+  if include_stats or not has_term_target:
     stats_data = get_stats.get_stats()
     stats_json_path = ols_utils.write_json_output(
         stats_data, out_dir / "stats.json"
@@ -194,13 +183,15 @@ def run_pipeline(
         onto_profile_payload, out_dir / "ontology_profile.json"
     )
 
-  # Step 4: Generate standalone HTML5 interactive dashboard
-  dashboard_path = generate_dashboard.generate_dashboard(
-      output_path=out_dir / "dashboard.html",
-      term_json_path=term_json_path,
-      graph_json_path=hierarchy_json_path,
-      ontology_json_path=ontology_json_path,
-      stats_json_path=stats_json_path,
+  # Assemble dashboard directly from in-memory payloads to avoid re-reading JSON files.
+  dashboard_data = generate_dashboard.assemble_dashboard_data(
+      graph_data=hierarchy_payload,
+      ontology_data=onto_profile_payload,
+  )
+  dashboard_path = out_dir / "dashboard.html"
+  dashboard_path.write_text(
+      generate_dashboard.render_dashboard_html(dashboard_data),
+      encoding="utf-8",
   )
 
   return {
@@ -228,10 +219,10 @@ def format_pipeline_summary(result: dict[str, Any]) -> str:
       "EMBL-EBI OLS Visualize Skill (embl-ebi-ols-visualize) Pipeline Summary",
       "========================================================================",
   ]
-  h_payload = result.get("hierarchy_payload")
-  if isinstance(h_payload, dict):
-    target = h_payload.get("target_term", {})
-    metrics = h_payload.get("metrics", {})
+  hierarchy = result.get("hierarchy_payload")
+  if isinstance(hierarchy, dict):
+    target = hierarchy.get("target_term", {})
+    metrics = hierarchy.get("metrics", {})
     lines.extend([
         f"Target Term      : {target.get('label', 'N/A')} ({target.get('id', 'N/A')})",
         f"Defining Ontology: {target.get('ontology_prefix', 'N/A')} ({target.get('ontology', 'N/A')})",
@@ -244,18 +235,18 @@ def format_pipeline_summary(result: dict[str, Any]) -> str:
         ),
     ])
   elif result.get("ontology_data"):
-    onto = result["ontology_data"]
+    ontology_meta = result["ontology_data"]
     lines.extend([
-        f"Ontology Profiled: {onto.get('ontologyId', 'N/A')}",
-        f"Total Terms      : {onto.get('numberOfTerms', 0)}",
-        f"Total Properties : {onto.get('numberOfProperties', 0)}",
+        f"Ontology Profiled: {ontology_meta.get('ontologyId', 'N/A')}",
+        f"Total Terms      : {ontology_meta.get('numberOfTerms', 0)}",
+        f"Total Properties : {ontology_meta.get('numberOfProperties', 0)}",
     ])
 
   if result.get("stats_data"):
-    st = result["stats_data"]
+    stats = result["stats_data"]
     lines.append(
-        f"Repository Stats : {st.get('numberOfOntologies', 0)} ontologies, "
-        f"{st.get('numberOfClasses', 0)} classes indexed"
+        f"Repository Stats : {stats.get('numberOfOntologies', 0)} ontologies, "
+        f"{stats.get('numberOfClasses', 0)} classes indexed"
     )
 
   lines.extend([

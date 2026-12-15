@@ -28,8 +28,6 @@ import ols_utils  # pylint: disable=wrong-import-position
 def get_stats() -> dict[str, Any]:
   """Fetches global OLS4 repository statistics from `/v2/stats`.
 
-  Args:
-
   Returns:
     Dictionary containing global ontology, class, property, and individual counts.
   """

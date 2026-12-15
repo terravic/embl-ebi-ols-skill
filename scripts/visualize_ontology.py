@@ -14,10 +14,8 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import math
 from pathlib import Path
-import re
 import sys
 from typing import Any
 
@@ -26,9 +24,6 @@ if str(SCRIPT_DIR) not in sys.path:
   sys.path.insert(0, str(SCRIPT_DIR))
 
 import ols_utils  # pylint: disable=wrong-import-position
-
-
-_ASCII_DIGITS_RE = re.compile(r"[0-9]+")
 
 
 def _parse_count(val: Any) -> int | None:
@@ -41,7 +36,7 @@ def _parse_count(val: Any) -> int | None:
     return int(val) if math.isfinite(val) and val.is_integer() and val >= 0 else None
   if isinstance(val, str):
     stripped = val.strip()
-    if _ASCII_DIGITS_RE.fullmatch(stripped):
+    if stripped and stripped.isascii() and stripped.isdigit():
       return int(stripped)
   return None
 
@@ -50,13 +45,31 @@ def _first_text(val: Any) -> str:
   """Extracts the first non-empty scalar string from a string or list."""
   if isinstance(val, str):
     return val.strip()
-  if isinstance(val, list):
-    for item in val:
-      if item is not None and not isinstance(item, (dict, list, bool)):
-        text = str(item).strip()
-        if text:
-          return text
+  if not isinstance(val, list):
+    return ""
+  for item in val:
+    if item is None or isinstance(item, (dict, list, bool)):
+      continue
+    text = str(item).strip()
+    if text:
+      return text
   return ""
+
+
+def _extract_license(config: dict[str, Any]) -> dict[str, str]:
+  """Normalizes license metadata from ontology `config.license` or annotations."""
+  license_info = config.get("license")
+  if isinstance(license_info, dict):
+    return {
+        "label": str(license_info.get("label") or ""),
+        "url": str(license_info.get("url") or ""),
+    }
+  annotations = config.get("annotations")
+  lic_urls = annotations.get("license") if isinstance(annotations, dict) else None
+  return {
+      "label": "",
+      "url": _first_text(lic_urls),
+  }
 
 
 def profile_ontology(ontology_data: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -81,34 +94,23 @@ def profile_ontology(ontology_data: dict[str, Any] | None) -> dict[str, Any] | N
   homepage = str(config.get("homepage") or "")
   tracker = str(config.get("tracker") or "")
 
-  license_info = config.get("license")
-  if isinstance(license_info, dict):
-    license_norm = {
-        "label": str(license_info.get("label") or ""),
-        "url": str(license_info.get("url") or ""),
-    }
-  else:
-    annotations = config.get("annotations")
-    lic_urls = annotations.get("license") if isinstance(annotations, dict) else None
-    license_norm = {
-        "label": "",
-        "url": _first_text(lic_urls),
-    }
+  license_norm = _extract_license(config)
 
   raw_roots = ontology_data.get("roots")
   roots_norm: list[dict[str, Any]] = []
   if isinstance(raw_roots, list):
     for r in raw_roots:
-      if isinstance(r, dict):
-        rid = r.get("obo_id") or ols_utils.iri_to_obo_id(str(r.get("iri") or ""))
-        if not rid:
-          continue
-        roots_norm.append({
-            "id": rid,
-            "iri": str(r.get("iri") or ""),
-            "label": str(r.get("label") or rid),
-            "description": _first_text(r.get("description")),
-        })
+      if not isinstance(r, dict):
+        continue
+      rid = r.get("obo_id") or ols_utils.iri_to_obo_id(str(r.get("iri") or ""))
+      if not rid:
+        continue
+      roots_norm.append({
+          "id": rid,
+          "iri": str(r.get("iri") or ""),
+          "label": str(r.get("label") or rid),
+          "description": _first_text(r.get("description")),
+      })
 
   num_terms = _parse_count(ontology_data.get("numberOfTerms"))
   num_props = _parse_count(ontology_data.get("numberOfProperties"))
@@ -149,15 +151,16 @@ def profile_repository_stats(stats_data: dict[str, Any] | None) -> dict[str, Any
   top_ontologies: list[dict[str, Any]] = []
   if isinstance(top_ontologies_raw, list):
     for item in top_ontologies_raw:
-      if isinstance(item, dict):
-        top_ontologies.append({
-            "ontology_id": str(item.get("ontologyId") or ""),
-            "title": str(item.get("title") or ""),
-            "preferred_prefix": str(item.get("preferredPrefix") or ""),
-            "number_of_classes": _parse_count(item.get("numberOfClasses")) or 0,
-            "number_of_properties": _parse_count(item.get("numberOfProperties")) or 0,
-            "number_of_individuals": _parse_count(item.get("numberOfIndividuals")) or 0,
-        })
+      if not isinstance(item, dict):
+        continue
+      top_ontologies.append({
+          "ontology_id": str(item.get("ontologyId") or ""),
+          "title": str(item.get("title") or ""),
+          "preferred_prefix": str(item.get("preferredPrefix") or ""),
+          "number_of_classes": _parse_count(item.get("numberOfClasses")) or 0,
+          "number_of_properties": _parse_count(item.get("numberOfProperties")) or 0,
+          "number_of_individuals": _parse_count(item.get("numberOfIndividuals")) or 0,
+      })
 
   profile: dict[str, Any] = {
       "number_of_ontologies": _parse_count(stats_data.get("numberOfOntologies")),
@@ -190,15 +193,13 @@ def build_ontology_visualization_payload(
   onto_profile = profile_ontology(ontology_data)
   repo_stats = profile_repository_stats(stats_data)
 
+  provenance = ols_utils.provenance_metadata()
   return {
-      "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+      "generated_at": provenance["generated_at"],
       "ontology_profile": onto_profile,
       "repository_stats": repo_stats,
-      "citations": [
-          {"id": "ols4_2025", "text": ols_utils.PRIMARY_CITATION},
-          {"id": "ols_2015", "text": ols_utils.ORIGINAL_CITATION},
-      ],
-      "disclaimer": ols_utils.SCIENTIFIC_DISCLAIMER,
+      "citations": provenance["citations"],
+      "disclaimer": provenance["disclaimer"],
   }
 
 
@@ -229,13 +230,16 @@ def main(argv: list[str] | None = None) -> int:
   parser = build_parser()
   args = parser.parse_args(argv)
   try:
-    onto_data = None
-    stats_data = None
-    if args.ontology_json:
-      onto_data = ols_utils.load_json_object(args.ontology_json, "Ontology JSON")
-
-    if args.stats_json:
-      stats_data = ols_utils.load_json_object(args.stats_json, "Stats JSON")
+    onto_data = (
+        ols_utils.load_json_object(args.ontology_json, "Ontology JSON")
+        if args.ontology_json
+        else None
+    )
+    stats_data = (
+        ols_utils.load_json_object(args.stats_json, "Stats JSON")
+        if args.stats_json
+        else None
+    )
 
     payload = build_ontology_visualization_payload(
         ontology_data=onto_data, stats_data=stats_data

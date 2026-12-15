@@ -42,25 +42,13 @@ def suggest_ols(
   Returns:
     OLS4 suggestion response dictionary.
   """
-  if not query or not query.strip():
-    raise ValueError("Autocomplete query (--query) must be a non-empty string.")
-  if rows < 1:
-    raise ValueError("--rows must be >= 1.")
-  if start < 0:
-    raise ValueError("--start must be >= 0.")
-
-  params: dict[str, Any] = {
-      "q": query.strip(),
-      "rows": rows,
-      "start": start,
-  }
-  if ontology is not None:
-    slugs = [item.strip() for item in ontology.split(",") if item.strip()]
-    if not slugs:
-      raise ValueError("--ontology must not be empty or whitespace.")
-    params["ontology"] = ",".join(
-        ols_utils.validate_ontology_slug(s) for s in slugs
-    )
+  params = ols_utils.build_search_params(
+      query,
+      ontology=ontology,
+      rows=rows,
+      start=start,
+      query_label="Autocomplete query",
+  )
 
   return ols_utils.make_request(
       f"{ols_utils.BASE_URL}/suggest",

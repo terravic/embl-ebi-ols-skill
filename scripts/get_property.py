@@ -44,24 +44,17 @@ def get_property(
   Returns:
     Property metadata dictionary with optional `relations` block.
   """
-  rel_list = ols_utils.parse_relations(
-      relations, VALID_PROPERTY_RELATIONS, "property relation"
+  prop_data, _, _ = ols_utils.fetch_entity(
+      endpoint="properties",
+      entity_label="property",
+      valid_relations=VALID_PROPERTY_RELATIONS,
+      embedded_key="properties",
+      relation_label="property relation",
+      obo_id=obo_id,
+      iri=iri,
+      ontology=ontology,
+      relations=relations,
   )
-  target_iri, onto_slug = ols_utils.resolve_entity_target(
-      obo_id, iri, ontology, "property"
-  )
-  encoded_iri = ols_utils.double_encode_iri(target_iri)
-  base_url = f"{ols_utils.BASE_URL}/ontologies/{onto_slug}/properties/{encoded_iri}"
-
-  prop_data = ols_utils.make_request(base_url)
-
-  if rel_list:
-    rel_block: dict[str, Any] = {}
-    for rel in rel_list:
-      rel_resp = ols_utils.make_request(f"{base_url}/{rel}")
-      rel_block[rel] = ols_utils.extract_embedded_list(rel_resp, "properties")
-    prop_data["relations"] = rel_block
-
   return prop_data
 
 

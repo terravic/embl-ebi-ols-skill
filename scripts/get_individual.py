@@ -44,27 +44,18 @@ def get_individual(
   Returns:
     Individual metadata dictionary with optional `relations` block.
   """
-  rel_list = ols_utils.parse_relations(
-      relations, VALID_INDIVIDUAL_RELATIONS, "individual relation"
+  ind_data, _, _ = ols_utils.fetch_entity(
+      endpoint="individuals",
+      entity_label="individual",
+      valid_relations=VALID_INDIVIDUAL_RELATIONS,
+      embedded_key="terms",
+      raw_relations=("jstree",),
+      relation_label="individual relation",
+      obo_id=obo_id,
+      iri=iri,
+      ontology=ontology,
+      relations=relations,
   )
-  target_iri, onto_slug = ols_utils.resolve_entity_target(
-      obo_id, iri, ontology, "individual"
-  )
-  encoded_iri = ols_utils.double_encode_iri(target_iri)
-  base_url = f"{ols_utils.BASE_URL}/ontologies/{onto_slug}/individuals/{encoded_iri}"
-
-  ind_data = ols_utils.make_request(base_url)
-
-  if rel_list:
-    rel_block: dict[str, Any] = {}
-    for rel in rel_list:
-      rel_resp = ols_utils.make_request(f"{base_url}/{rel}")
-      if rel == "jstree":
-        rel_block[rel] = rel_resp
-      else:
-        rel_block[rel] = ols_utils.extract_embedded_list(rel_resp, "terms")
-    ind_data["relations"] = rel_block
-
   return ind_data
 
 

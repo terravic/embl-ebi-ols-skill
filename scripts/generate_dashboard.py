@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import configparser
-from datetime import datetime, timezone
 import html
 import json
 import os
@@ -32,6 +31,62 @@ import ols_utils  # pylint: disable=wrong-import-position
 import visualize_hierarchy  # pylint: disable=wrong-import-position
 import visualize_ontology  # pylint: disable=wrong-import-position
 
+_SAFE_JSON_TRANS = str.maketrans({
+    "&": "\\u0026",
+    "<": "\\u003c",
+    ">": "\\u003e",
+    "\u2028": "\\u2028",
+    "\u2029": "\\u2029",
+})
+
+
+def _theme_from_gtk_env() -> str | None:
+  gtk_theme = os.environ.get("GTK_THEME", "")
+  if not gtk_theme:
+    return None
+  return "dark" if "dark" in gtk_theme.lower() else "light"
+
+
+def _theme_from_gsettings() -> str | None:
+  for gs_key in ("color-scheme", "gtk-theme"):
+    try:
+      proc = subprocess.run(
+          ["gsettings", "get", "org.gnome.desktop.interface", gs_key],
+          capture_output=True,
+          text=True,
+          encoding="utf-8",
+          errors="replace",
+          timeout=1.5,
+          check=False,
+      )
+    except (OSError, subprocess.SubprocessError):
+      return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+      continue
+    out_lower = proc.stdout.strip().strip("'\"").lower()
+    if "dark" in out_lower:
+      return "dark"
+    if "light" in out_lower or (gs_key == "gtk-theme" and out_lower):
+      return "light"
+  return None
+
+
+def _theme_from_kdeglobals() -> str | None:
+  kde_cfg = Path.home() / ".config" / "kdeglobals"
+  try:
+    kde_raw = kde_cfg.read_text(encoding="utf-8", errors="replace")
+  except OSError:
+    return None
+  kde_parser = configparser.ConfigParser(interpolation=None, strict=False)
+  try:
+    kde_parser.read_string("[__root__]\n" + kde_raw)
+  except configparser.Error:
+    return None
+  scheme = kde_parser.get("General", "ColorScheme", fallback="").strip().lower()
+  if not scheme:
+    return None
+  return "dark" if "dark" in scheme else "light"
+
 
 def detect_host_system_theme() -> str:
   """Detects the desktop appearance preference ('dark' or 'light').
@@ -42,44 +97,10 @@ def detect_host_system_theme() -> str:
   `gsettings`, `kdeglobals`) and defaults to 'dark' when none are available.
   """
   try:
-    gtk_theme = os.environ.get("GTK_THEME", "")
-    if gtk_theme:
-      return "dark" if "dark" in gtk_theme.lower() else "light"
-
-    for gs_key in ("color-scheme", "gtk-theme"):
-      try:
-        proc = subprocess.run(
-            ["gsettings", "get", "org.gnome.desktop.interface", gs_key],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=1.5,
-            check=False,
-        )
-      except (OSError, subprocess.SubprocessError):
-        break
-      if proc.returncode == 0 and proc.stdout.strip():
-        out_lower = proc.stdout.strip().strip("'\"").lower()
-        if "dark" in out_lower:
-          return "dark"
-        if "light" in out_lower:
-          return "light"
-        if gs_key == "gtk-theme" and out_lower:
-          return "light"
-
-    kde_cfg = Path.home() / ".config" / "kdeglobals"
-    if kde_cfg.is_file():
-      kde_parser = configparser.ConfigParser(interpolation=None, strict=False)
-      try:
-        kde_raw = kde_cfg.read_text(encoding="utf-8", errors="replace")
-        kde_parser.read_string("[__root__]\n" + kde_raw)
-      except configparser.Error:
-        kde_parser = None
-      if kde_parser is not None:
-        scheme = kde_parser.get("General", "ColorScheme", fallback="").strip().lower()
-        if scheme:
-          return "dark" if "dark" in scheme else "light"
+    for probe in (_theme_from_gtk_env, _theme_from_gsettings, _theme_from_kdeglobals):
+      theme = probe()
+      if theme is not None:
+        return theme
   except Exception:  # pylint: disable=broad-except
     pass
   return "dark"
@@ -93,9 +114,12 @@ def _load_example_datasets(active_target_id: str) -> dict[str, dict[str, Any]]:
   the active dataset never inherits anything from an example.
   """
   examples: dict[str, dict[str, Any]] = {}
+  profile_cache: dict[str, dict[str, Any] | None] = {}
   for fname in ols_utils.EXAMPLE_TERM_FILES:
     try:
       raw = ols_utils.load_example_data(fname)
+      if visualize_hierarchy.canonical_node_id(raw) == active_target_id:
+        continue
       built = visualize_hierarchy.build_hierarchy_payload(raw)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
       ols_utils.LOGGER.warning("Skipping example dataset %s: %s", fname, exc)
@@ -106,14 +130,17 @@ def _load_example_datasets(active_target_id: str) -> dict[str, dict[str, Any]]:
     onto_file = ols_utils.EXAMPLE_ONTOLOGY_FILES.get(
         str(built["target_term"].get("ontology") or "").lower()
     )
-    profile = None
+    profile: dict[str, Any] | None = None
     if onto_file:
-      try:
-        profile = visualize_ontology.profile_ontology(
-            ols_utils.load_example_data(onto_file)
-        )
-      except (OSError, ValueError, json.JSONDecodeError):
-        profile = None
+      if onto_file not in profile_cache:
+        try:
+          profile_cache[onto_file] = visualize_ontology.profile_ontology(
+              ols_utils.load_example_data(onto_file)
+          )
+        except (OSError, ValueError, json.JSONDecodeError):
+          profile_cache[onto_file] = None
+      cached = profile_cache[onto_file]
+      profile = dict(cached) if cached is not None else None
     built["ontology_profile"] = profile
     built["repository_stats"] = None
     built["source"] = "example"
@@ -196,7 +223,7 @@ def assemble_dashboard_data(
     payload = dict(term_data)
   elif term_data:
     merged_term = dict(term_data)
-    if graph_data and isinstance(graph_data, dict):
+    if graph_data:
       raw_rels = merged_term.get("relations")
       rels_copy = dict(raw_rels) if isinstance(raw_rels, dict) else {}
       rels_copy["graph"] = graph_data
@@ -216,14 +243,7 @@ def assemble_dashboard_data(
   payload["ontology_profile"] = onto_profile
   payload["repository_stats"] = repo_stats
   payload["system_theme"] = detect_host_system_theme()
-  payload["generated_at"] = datetime.now(timezone.utc).strftime(
-      "%Y-%m-%dT%H:%M:%SZ"
-  )
-  payload["citations"] = [
-      {"id": "ols4_2025", "text": ols_utils.PRIMARY_CITATION},
-      {"id": "ols_2015", "text": ols_utils.ORIGINAL_CITATION},
-  ]
-  payload["disclaimer"] = ols_utils.SCIENTIFIC_DISCLAIMER
+  payload.update(ols_utils.provenance_metadata())
 
   active_id = str((payload.get("target_term") or {}).get("id") or "")
   payload["examples"] = _load_example_datasets(active_target_id=active_id)
@@ -244,24 +264,16 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
       str(target.get("ontology_prefix") or target.get("ontology") or "").upper()
   )
   raw_iri = str(target.get("iri") or "").strip()
-  target_iri_href = (
-      html.escape(raw_iri, quote=True)
-      if raw_iri.lower().startswith(("http://", "https://"))
-      else "#"
-  )
+  try:
+    target_iri_href = html.escape(ols_utils.validate_http_url(raw_iri, "IRI"), quote=True)
+  except ValueError:
+    target_iri_href = "#"
   target_iri = html.escape(raw_iri, quote=True)
   is_obsolete = bool(target.get("is_obsolete", False))
   status_label = ("Obsolete" if is_obsolete else "Active") if target else ""
   status_class = "status-critical" if is_obsolete else "status-nominal"
 
-  safe_json = (
-      json.dumps(dashboard_data, ensure_ascii=False)
-      .replace("&", "\\u0026")
-      .replace("<", "\\u003c")
-      .replace(">", "\\u003e")
-      .replace("\u2028", "\\u2028")
-      .replace("\u2029", "\\u2029")
-  )
+  safe_json = json.dumps(dashboard_data, ensure_ascii=False).translate(_SAFE_JSON_TRANS)
 
   primary_citation_html = html.escape(ols_utils.PRIMARY_CITATION)
   original_citation_html = html.escape(ols_utils.ORIGINAL_CITATION)
@@ -286,7 +298,6 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
       --font-serif: 'Instrument Serif', Georgia, serif;
       --font-mono: 'IBM Plex Mono', monospace;
       --radius-sm: 6px;
-      --radius-md: 8px;
 
       /* Data Visualization Semantic Palette */
       --viz-teal: #0D9488;
@@ -300,42 +311,24 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
     :root, [data-theme="dark"] {{
       --bg-main: #0D0E11;
       --bg-card: #16171D;
-      --bg-surface: #16171D;
       --bg-elevated: #0D0E11;
       --bg-stage: #16171D;
       --border-color: #292A30;
-      --gridline-color: #292A30;
       --text-main: #ECE8E2;
       --text-muted: #9A9895;
       --accent: #0D9488;
-      --accent-strong: #0D9488;
-      --node-fill: #16171D;
-      --node-stroke: #0D9488;
-      --target-fill: #4F46E5;
-      --target-stroke: #ECE8E2;
-      --root-fill: #059669;
-      --path-highlight: #D97706;
     }}
 
     /* Light Mode Tokens */
     [data-theme="light"] {{
       --bg-main: #FAFAF9;
       --bg-card: #FFFFFF;
-      --bg-surface: #FFFFFF;
       --bg-elevated: #FAFAF9;
       --bg-stage: #FFFFFF;
       --border-color: #E7E5E4;
-      --gridline-color: #E7E5E4;
       --text-main: #1C1917;
       --text-muted: #787774;
       --accent: #0D9488;
-      --accent-strong: #0D9488;
-      --node-fill: #FFFFFF;
-      --node-stroke: #0D9488;
-      --target-fill: #4F46E5;
-      --target-stroke: #1C1917;
-      --root-fill: #059669;
-      --path-highlight: #D97706;
     }}
 
     * {{
@@ -1276,7 +1269,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           return copy;
         }});
         const rawTrees = Array.isArray(payload.trees) ? payload.trees : (payload.tree ? [payload.tree] : []);
-        treesData = JSON.parse(JSON.stringify(rawTrees));
+        treesData = [...rawTrees];
         metrics = payload.metrics || {{}};
         targetTerm = payload.target_term || {{}};
         nodeMap = new Map(nodes.map(n => [n.id, n]));
@@ -1447,17 +1440,22 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         }} else {{
           xrefsEl.innerHTML = '<span class="mono-val" style="font-size:0.74rem; color:var(--text-muted);">None</span>';
         }}
+      }}
 
-        document.querySelectorAll("#inspector-drawer [data-focus-id]").forEach(el => {{
-          el.addEventListener("click", function() {{
-            const fid = this.getAttribute("data-focus-id");
-            if (fid) {{
-              updateInspector(fid);
-              highlightSelectedNodeInGraph(fid);
-            }}
-          }});
+      function attachFocusPillDelegation(containerId) {{
+        const root = document.getElementById(containerId);
+        if (!root) return;
+        root.addEventListener("click", function(event) {{
+          const pill = event.target && event.target.closest && event.target.closest("[data-focus-id]");
+          const fid = pill && pill.getAttribute("data-focus-id");
+          if (fid) {{
+            updateInspector(fid);
+            highlightSelectedNodeInGraph(fid);
+          }}
         }});
       }}
+      attachFocusPillDelegation("inspector-drawer");
+      attachFocusPillDelegation("pipeline-content");
 
       // ==========================================================================
       // View 4: Data Pipeline (Flat Single-Level Bento Partition)
@@ -1523,16 +1521,6 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
             "<h3 class='bento-pane-title'>Edges</h3>" +
             "<div style='max-height:185px; overflow-y:auto;'><table class='data-table'><thead><tr><th>Source -&gt; Target</th><th>Relation</th><th>Type</th></tr></thead><tbody>" + edgeRows + "</tbody></table></div>" +
           "</div>";
-
-        container.querySelectorAll("[data-focus-id]").forEach(el => {{
-          el.addEventListener("click", function() {{
-            const fid = this.getAttribute("data-focus-id");
-            if (fid) {{
-              updateInspector(fid);
-              highlightSelectedNodeInGraph(fid);
-            }}
-          }});
-        }});
       }}
 
       // ==========================================================================
@@ -1730,6 +1718,8 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
       let glProgram = null;
       let glPosBuffer = null;
       let glColorBuffer = null;
+      let glPosLoc = -1;
+      let glColLoc = -1;
 
       function initWebGLContext() {{
         try {{
@@ -1779,6 +1769,8 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
 
           glPosBuffer = gl.createBuffer();
           glColorBuffer = gl.createBuffer();
+          glPosLoc = gl.getAttribLocation(glProgram, "a_pos");
+          glColLoc = gl.getAttribLocation(glProgram, "a_color");
           return true;
         }} catch (_) {{
           gl = null;
@@ -1805,23 +1797,23 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           ? new Map(nodes3d.map(n => [n.id, n]))
           : new Map();
 
-        const depthGroups = new Map();
+        const depthCounts = new Map();
         nodes.forEach(n => {{
           const d = Number(n.depth || 0);
-          if (!depthGroups.has(d)) depthGroups.set(d, []);
-          depthGroups.get(d).push(n);
+          depthCounts.set(d, (depthCounts.get(d) || 0) + 1);
         }});
+        const depthOffsets = new Map();
 
         nodes3d = nodes.map(n => {{
+          const d = Number(n.depth || 0);
+          const idx = depthOffsets.get(d) || 0;
+          depthOffsets.set(d, idx + 1);
           if (preserveViewport && prevMap.has(n.id)) {{
             const existing = prevMap.get(n.id);
             existing.ref = n;
             return existing;
           }}
-          const d = Number(n.depth || 0);
-          const group = depthGroups.get(d) || [n];
-          const idx = group.indexOf(n);
-          const count = group.length;
+          const count = depthCounts.get(d) || 1;
           const angle = (idx / Math.max(1, count)) * Math.PI * 2;
           const radius = count === 1 ? 0 : (75 + count * 18);
           return {{
@@ -1942,12 +1934,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
 
       let camera = {{ viewerDist: 520, fov: 560 }};
 
-      function project3D(x, y, z, width, height) {{
-        const cosY = Math.cos(rotY);
-        const sinY = Math.sin(rotY);
-        const cosX = Math.cos(rotX);
-        const sinX = Math.sin(rotX);
-
+      function project3D(x, y, z, width, height, cosY, sinY, cosX, sinX) {{
         const px = x - sceneBounds.cx;
         const py = y - sceneBounds.cy;
         const pz = z - sceneBounds.cz;
@@ -1987,6 +1974,8 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         const colors = [];
 
         links3d.forEach(l => {{
+          const pattern = l.edge.style && l.edge.style.pattern;
+          if (pattern === "dashed" || pattern === "dotted") return;
           const s = projMap.get(l.source.id);
           const t = projMap.get(l.target.id);
           if (!s || !t) return;
@@ -2011,147 +2000,153 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
-        const posLoc = gl.getAttribLocation(glProgram, "a_pos");
         gl.bindBuffer(gl.ARRAY_BUFFER, glPosBuffer);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(positions), gl.DYNAMIC_DRAW);
-        gl.enableVertexAttribArray(posLoc);
-        gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+        gl.enableVertexAttribArray(glPosLoc);
+        gl.vertexAttribPointer(glPosLoc, 2, gl.FLOAT, false, 0, 0);
 
-        const colLoc = gl.getAttribLocation(glProgram, "a_color");
         gl.bindBuffer(gl.ARRAY_BUFFER, glColorBuffer);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(colors), gl.DYNAMIC_DRAW);
-        gl.enableVertexAttribArray(colLoc);
-        gl.vertexAttribPointer(colLoc, 4, gl.FLOAT, false, 0, 0);
+        gl.enableVertexAttribArray(glColLoc);
+        gl.vertexAttribPointer(glColLoc, 4, gl.FLOAT, false, 0, 0);
 
         gl.drawArrays(gl.LINES, 0, positions.length / 2);
       }}
 
       function draw3DScene() {{
-        if (activeTab === "3d") {{
-          const rect = stage3d.getBoundingClientRect();
-          const width = Math.max(300, rect.width || 840);
-          const height = Math.max(300, rect.height || 560);
-          if (stage3d.width !== width || stage3d.height !== height) {{
-            stage3d.width = width;
-            stage3d.height = height;
-          }}
-
-          if (autoRotate3d && !isDragging3d) {{
-            rotY += 0.0042;
-          }}
-
-          const isLight = document.documentElement.getAttribute("data-theme") === "light";
-          ctx3d.clearRect(0, 0, width, height);
-
-          camera = cameraParams(width, height);
-          projectedNodes = nodes3d.map(n => {{
-            const p = project3D(n.x, n.y, n.z, width, height);
-            return {{ ...n, ...p }};
-          }});
-          const projMap = new Map(projectedNodes.map(p => [p.id, p]));
-
-          // Hardware WebGL pass for structural bonds
-          renderWebGLBonds(width, height, projMap);
-
-          // Software projection pass for patterned/dashed edges & full fallback
-          links3d.forEach(l => {{
-            const s = projMap.get(l.source.id);
-            const t = projMap.get(l.target.id);
-            if (!s || !t) return;
-
-            ctx3d.save();
-            const isRootEdge = highlightRootPath && l.edge.on_root_path;
-            const strokeHex = isRootEdge ? SEMANTIC_PALETTE.amber : resolveRelationColor(l.edge.type);
-            const alpha = (highlightRootPath && !l.edge.on_root_path) ? 0.22 : 0.68;
-            ctx3d.strokeStyle = hexToRgbaCss(strokeHex, alpha);
-            ctx3d.lineWidth = isRootEdge ? 2.8 : 1.75;
-
-            if (l.edge.style && l.edge.style.pattern === "dashed") {{
-              ctx3d.setLineDash([6, 4]);
-            }} else if (l.edge.style && l.edge.style.pattern === "dotted") {{
-              ctx3d.setLineDash([3, 3]);
-            }}
-
-            ctx3d.beginPath();
-            ctx3d.moveTo(s.sx, s.sy);
-            ctx3d.lineTo(t.sx, t.sy);
-            ctx3d.stroke();
-            ctx3d.restore();
-          }});
-
-          // Sort nodes back-to-front by Z depth (Flat solid semantic palette fills, no multi-stop gradients).
-          // Sorting `projectedNodes` in place keeps hover/click reverse hit-testing front-to-back.
-          projectedNodes.sort((a, b) => b.depth - a.depth);
-          projectedNodes.forEach(p => {{
-            const n = p.ref;
-            const matchesSearch = !searchQuery ||
-              (n.label || "").toLowerCase().includes(searchQuery) ||
-              (n.id || "").toLowerCase().includes(searchQuery);
-
-            const baseR = n.is_target ? 13.5 : (n.is_root ? 11 : 9);
-            const r = Math.max(4.5, baseR * p.scale);
-
-            ctx3d.save();
-            ctx3d.globalAlpha = matchesSearch ? 1.0 : 0.2;
-
-            const fillColor = resolveNodeSemanticColor(n);
-            ctx3d.beginPath();
-            ctx3d.arc(p.sx, p.sy, r, 0, Math.PI * 2);
-            ctx3d.fillStyle = fillColor;
-            ctx3d.fill();
-
-            const isSelected = n.id === selectedNodeId;
-            const isPathNode = highlightRootPath && n.on_root_path;
-            ctx3d.lineWidth = (isSelected || n.is_target || isPathNode) ? 2.5 : 1.25;
-            ctx3d.strokeStyle = isPathNode
-              ? SEMANTIC_PALETTE.amber
-              : (isSelected ? (isLight ? "#1C1917" : "#ECE8E2") : (isLight ? "#FFFFFF" : "#0D0E11"));
-            ctx3d.stroke();
-            ctx3d.restore();
-          }});
-
-          // Labels: constant on-screen size, placed by priority without
-          // overlaps; zooming in (wheel) reveals more labels and more detail.
-          const detail3d = detailForZoom(zoom3d);
-          const obstacles3d = [];
-          const cands3d = [];
-          const items3d = [];
-          projectedNodes.forEach((p, i) => {{
-            const n = p.ref;
-            const r = Math.max(4.5, (n.is_target ? 13.5 : (n.is_root ? 11 : 9)) * p.scale);
-            obstacles3d.push({{ x: p.sx - r, y: p.sy - r, w: 2 * r, h: 2 * r }});
-            const lines3d = buildLabelLines(n, detail3d);
-            const size = linesSize(lines3d);
-            const isHovered = hoveredNode3d && hoveredNode3d.id === n.id;
-            cands3d.push({{
-              options: labelPlacements(p.sx, p.sy, r, size, ["below", "above", "right", "left"]),
-              priority: labelPriority(n) + (isHovered ? 45 : 0) - p.depth * 1e-4,
-              own: i
-            }});
-            items3d.push({{ p: p, lines: lines3d, r: r, dim: Boolean(searchQuery) && !nodeMatchesSearch(n) }});
-          }});
-          const chosen3d = placeLabels(cands3d, obstacles3d, width, height);
-          ctx3d.save();
-          ctx3d.lineJoin = "round";
-          ctx3d.lineWidth = 3;
-          ctx3d.strokeStyle = isLight ? "#FFFFFF" : "#16171D";
-          items3d.forEach((it, i) => {{
-            const opt = chosen3d[i];
-            if (!opt) return;
-            ctx3d.globalAlpha = it.dim ? 0.3 : 1.0;
-            ctx3d.textAlign = opt.anchor === "middle" ? "center" : (opt.anchor === "end" ? "right" : "left");
-            it.lines.forEach((l, li) => {{
-              const px = l.kind === "main" ? LABEL_FONT_PX : LABEL_FONT_PX - 1;
-              ctx3d.font = l.weight + " " + px + "px " + (l.kind === "id" ? "'IBM Plex Mono', monospace" : "'DM Sans', sans-serif");
-              ctx3d.fillStyle = l.kind === "main" ? (isLight ? "#1C1917" : "#ECE8E2") : (isLight ? "#787774" : "#9A9895");
-              const x = it.p.sx + opt.dx;
-              const y = it.p.sy + opt.dy + li * LABEL_LINE_PX;
-              ctx3d.strokeText(l.text, x, y);
-              ctx3d.fillText(l.text, x, y);
-            }});
-          }});
-          ctx3d.restore();
+        if (activeTab !== "3d") {{
+          requestAnimationFrame(draw3DScene);
+          return;
         }}
+        const rect = stage3d.getBoundingClientRect();
+        const width = Math.max(300, rect.width || 840);
+        const height = Math.max(300, rect.height || 560);
+        if (stage3d.width !== width || stage3d.height !== height) {{
+          stage3d.width = width;
+          stage3d.height = height;
+        }}
+
+        if (autoRotate3d && !isDragging3d) {{
+          rotY += 0.0042;
+        }}
+
+        const isLight = document.documentElement.getAttribute("data-theme") === "light";
+        ctx3d.clearRect(0, 0, width, height);
+
+        camera = cameraParams(width, height);
+        const cosY = Math.cos(rotY);
+        const sinY = Math.sin(rotY);
+        const cosX = Math.cos(rotX);
+        const sinX = Math.sin(rotX);
+        projectedNodes = nodes3d.map(n => {{
+          const p = project3D(n.x, n.y, n.z, width, height, cosY, sinY, cosX, sinX);
+          return {{ ...n, ...p }};
+        }});
+        const projMap = new Map(projectedNodes.map(p => [p.id, p]));
+
+        // Hardware WebGL pass for solid structural bonds
+        renderWebGLBonds(width, height, projMap);
+
+        // 2D pass for patterned/dashed edges (and full fallback when WebGL is unavailable)
+        links3d.forEach(l => {{
+          const pattern = l.edge.style && l.edge.style.pattern;
+          if (hasWebGL && pattern !== "dashed" && pattern !== "dotted") return;
+          const s = projMap.get(l.source.id);
+          const t = projMap.get(l.target.id);
+          if (!s || !t) return;
+
+          ctx3d.save();
+          const isRootEdge = highlightRootPath && l.edge.on_root_path;
+          const strokeHex = isRootEdge ? SEMANTIC_PALETTE.amber : resolveRelationColor(l.edge.type);
+          const alpha = (highlightRootPath && !l.edge.on_root_path) ? 0.22 : 0.68;
+          ctx3d.strokeStyle = hexToRgbaCss(strokeHex, alpha);
+          ctx3d.lineWidth = isRootEdge ? 2.8 : 1.75;
+
+          if (pattern === "dashed") {{
+            ctx3d.setLineDash([6, 4]);
+          }} else if (pattern === "dotted") {{
+            ctx3d.setLineDash([3, 3]);
+          }}
+
+          ctx3d.beginPath();
+          ctx3d.moveTo(s.sx, s.sy);
+          ctx3d.lineTo(t.sx, t.sy);
+          ctx3d.stroke();
+          ctx3d.restore();
+        }});
+
+        // Sort nodes back-to-front by Z depth (Flat solid semantic palette fills, no multi-stop gradients).
+        // Sorting `projectedNodes` in place keeps hover/click reverse hit-testing front-to-back.
+        projectedNodes.sort((a, b) => b.depth - a.depth);
+        projectedNodes.forEach(p => {{
+          const n = p.ref;
+          const matchesSearch = !searchQuery ||
+            (n.label || "").toLowerCase().includes(searchQuery) ||
+            (n.id || "").toLowerCase().includes(searchQuery);
+
+          const baseR = n.is_target ? 13.5 : (n.is_root ? 11 : 9);
+          const r = Math.max(4.5, baseR * p.scale);
+
+          ctx3d.save();
+          ctx3d.globalAlpha = matchesSearch ? 1.0 : 0.2;
+
+          const fillColor = resolveNodeSemanticColor(n);
+          ctx3d.beginPath();
+          ctx3d.arc(p.sx, p.sy, r, 0, Math.PI * 2);
+          ctx3d.fillStyle = fillColor;
+          ctx3d.fill();
+
+          const isSelected = n.id === selectedNodeId;
+          const isPathNode = highlightRootPath && n.on_root_path;
+          ctx3d.lineWidth = (isSelected || n.is_target || isPathNode) ? 2.5 : 1.25;
+          ctx3d.strokeStyle = isPathNode
+            ? SEMANTIC_PALETTE.amber
+            : (isSelected ? (isLight ? "#1C1917" : "#ECE8E2") : (isLight ? "#FFFFFF" : "#0D0E11"));
+          ctx3d.stroke();
+          ctx3d.restore();
+        }});
+
+        // Labels: constant on-screen size, placed by priority without
+        // overlaps; zooming in (wheel) reveals more labels and more detail.
+        const detail3d = detailForZoom(zoom3d);
+        const obstacles3d = [];
+        const cands3d = [];
+        const items3d = [];
+        projectedNodes.forEach((p, i) => {{
+          const n = p.ref;
+          const r = Math.max(4.5, (n.is_target ? 13.5 : (n.is_root ? 11 : 9)) * p.scale);
+          obstacles3d.push({{ x: p.sx - r, y: p.sy - r, w: 2 * r, h: 2 * r }});
+          const lines3d = buildLabelLines(n, detail3d);
+          const size = linesSize(lines3d);
+          const isHovered = hoveredNode3d && hoveredNode3d.id === n.id;
+          cands3d.push({{
+            options: labelPlacements(p.sx, p.sy, r, size, ["below", "above", "right", "left"]),
+            priority: labelPriority(n) + (isHovered ? 45 : 0) - p.depth * 1e-4,
+            own: i
+          }});
+          items3d.push({{ p: p, lines: lines3d, dim: Boolean(searchQuery) && !nodeMatchesSearch(n) }});
+        }});
+        const chosen3d = placeLabels(cands3d, obstacles3d, width, height);
+        ctx3d.save();
+        ctx3d.lineJoin = "round";
+        ctx3d.lineWidth = 3;
+        ctx3d.strokeStyle = isLight ? "#FFFFFF" : "#16171D";
+        items3d.forEach((it, i) => {{
+          const opt = chosen3d[i];
+          if (!opt) return;
+          ctx3d.globalAlpha = it.dim ? 0.3 : 1.0;
+          ctx3d.textAlign = opt.anchor === "middle" ? "center" : (opt.anchor === "end" ? "right" : "left");
+          it.lines.forEach((l, li) => {{
+            const px = l.kind === "main" ? LABEL_FONT_PX : LABEL_FONT_PX - 1;
+            ctx3d.font = l.weight + " " + px + "px " + (l.kind === "id" ? "'IBM Plex Mono', monospace" : "'DM Sans', sans-serif");
+            ctx3d.fillStyle = l.kind === "main" ? (isLight ? "#1C1917" : "#ECE8E2") : (isLight ? "#787774" : "#9A9895");
+            const x = it.p.sx + opt.dx;
+            const y = it.p.sy + opt.dy + li * LABEL_LINE_PX;
+            ctx3d.strokeText(l.text, x, y);
+            ctx3d.fillText(l.text, x, y);
+          }});
+        }});
+        ctx3d.restore();
         requestAnimationFrame(draw3DScene);
       }}
 
@@ -2338,7 +2333,38 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
       // priority) the first position that collides with nothing is used.
       // Returns the chosen placement per candidate, or null if hidden.
       function placeLabels(candidates, obstacles, viewW, viewH) {{
-        const placed = [];
+        const CELL = 64;
+        const cellKey = (cx, cy) => cx + "," + cy;
+        const insertBox = (grid, box, tag) => {{
+          const x0 = Math.floor(box.x / CELL), x1 = Math.floor((box.x + box.w) / CELL);
+          const y0 = Math.floor(box.y / CELL), y1 = Math.floor((box.y + box.h) / CELL);
+          for (let cx = x0; cx <= x1; cx++) {{
+            for (let cy = y0; cy <= y1; cy++) {{
+              const k = cellKey(cx, cy);
+              let bucket = grid.get(k);
+              if (!bucket) {{ bucket = []; grid.set(k, bucket); }}
+              bucket.push({{ box, tag }});
+            }}
+          }}
+        }};
+        const collides = (grid, b, skipTag) => {{
+          const x0 = Math.floor(b.x / CELL), x1 = Math.floor((b.x + b.w) / CELL);
+          const y0 = Math.floor(b.y / CELL), y1 = Math.floor((b.y + b.h) / CELL);
+          for (let cx = x0; cx <= x1; cx++) {{
+            for (let cy = y0; cy <= y1; cy++) {{
+              const bucket = grid.get(cellKey(cx, cy));
+              if (!bucket) continue;
+              for (let j = 0; j < bucket.length; j++) {{
+                const entry = bucket[j];
+                if (entry.tag !== skipTag && boxesOverlap(b, entry.box)) return true;
+              }}
+            }}
+          }}
+          return false;
+        }};
+        const obstacleGrid = new Map();
+        for (let j = 0; j < obstacles.length; j++) insertBox(obstacleGrid, obstacles[j], j);
+        const placedGrid = new Map();
         const chosen = new Array(candidates.length).fill(null);
         const order = candidates.map((c, i) => i).sort((a, b) => candidates[b].priority - candidates[a].priority);
         order.forEach(i => {{
@@ -2346,15 +2372,8 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           for (const opt of c.options) {{
             const b = opt.box;
             if (b.x < 0 || b.y < 0 || b.x + b.w > viewW || b.y + b.h > viewH) continue;
-            let ok = true;
-            for (let j = 0; j < obstacles.length && ok; j++) {{
-              if (j !== c.own && boxesOverlap(b, obstacles[j])) ok = false;
-            }}
-            for (let j = 0; j < placed.length && ok; j++) {{
-              if (boxesOverlap(b, placed[j])) ok = false;
-            }}
-            if (!ok) continue;
-            placed.push({{ x: b.x - 2, y: b.y - 1, w: b.w + 4, h: b.h + 2 }});
+            if (collides(obstacleGrid, b, c.own) || collides(placedGrid, b, -1)) continue;
+            insertBox(placedGrid, {{ x: b.x - 2, y: b.y - 1, w: b.w + 4, h: b.h + 2 }}, -2);
             chosen[i] = opt;
             break;
           }}
@@ -2631,7 +2650,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
             const lines2 = buildLabelLines(n, detail);
             const size = linesSize(lines2);
             cands.push({{ options: labelPlacements(sx, sy, r, size, ["below", "above", "right", "left"]), priority: labelPriority(n), own: i }});
-            items.push({{ kind: "node", n: n, lines: lines2, r: r }});
+            items.push({{ kind: "node", lines: lines2 }});
           }});
           if (detail.edgeLabels) {{
             linkData.forEach(d => {{
@@ -2787,7 +2806,6 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         const baseRadius = d => d.data.is_target ? 8.5 : 6;
         let visible = [];
         let nodeSel = null;
-        let linkSel = null;
 
         function updateGeometry() {{
           if (!nodeSel) return;
@@ -2818,7 +2836,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
             // try above/below first; leaves prefer the free space to the right.
             const order = d.children ? ["above", "below", "right"] : ["right", "above", "below"];
             cands.push({{ options: labelPlacements(sx, sy, r, size, order), priority: labelPriority(n) + (d._children ? 3 : 0), own: i }});
-            items.push({{ lines: lines2, r: r }});
+            items.push({{ lines: lines2 }});
           }});
           const chosen = placeLabels(cands, obstacles, width, height);
           nodeSel.select("text").each(function(d, i) {{
@@ -2836,7 +2854,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           linkLayer.selectAll("*").remove();
           nodeLayer.selectAll("*").remove();
 
-          linkSel = linkLayer.selectAll("path.tree-link")
+          linkLayer.selectAll("path.tree-link")
             .data(root.links().filter(l => !l.source.data.__forest))
             .enter()
             .append("path")
@@ -3080,31 +3098,19 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         return "";
       }}
 
-      function extractComments(t) {{
+      function extractAnnotationList(t, key) {{
         const ann = t && t.annotation;
-        if (ann && typeof ann === "object") {{
-          const c = ann.comment;
-          if (Array.isArray(c)) return c.map(cleanScalarText).filter(Boolean);
-          const single = cleanScalarText(c);
-          if (single) return [single];
-        }}
-        return [];
-      }}
-
-      function extractConsider(t) {{
-        const ann = t && t.annotation;
-        if (ann && typeof ann === "object") {{
-          const c = ann.consider;
-          if (Array.isArray(c)) return c.map(cleanScalarText).filter(Boolean);
-          const single = cleanScalarText(c);
-          if (single) return [single];
-        }}
-        return [];
+        if (!ann || typeof ann !== "object") return [];
+        const val = ann[key];
+        if (Array.isArray(val)) return val.map(cleanScalarText).filter(Boolean);
+        const single = cleanScalarText(val);
+        return single ? [single] : [];
       }}
 
       function extractSynonyms(t) {{
         const out = [];
         const seen = new Set();
+        const seenNames = new Set();
         (Array.isArray(t.obo_synonym) ? t.obo_synonym : []).forEach(s => {{
           if (!s || typeof s !== "object") return;
           const name = cleanScalarText(s.name);
@@ -3122,16 +3128,20 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
               }}
             }});
           }}
-          const key = name.toLowerCase() + "|" + scope;
+          const lowerName = name.toLowerCase();
+          const key = lowerName + "|" + scope;
           if (seen.has(key)) return;
           seen.add(key);
+          seenNames.add(lowerName);
           out.push({{ name: name, scope: scope, type: s.type == null ? null : s.type, xrefs: xrefs }});
         }});
         (Array.isArray(t.synonyms) ? t.synonyms : []).forEach(name => {{
           const n = cleanScalarText(name);
-          if (n && !out.some(o => o.name.toLowerCase() === n.toLowerCase())) {{
-            out.push({{ name: n, scope: "", type: null, xrefs: [] }});
-          }}
+          if (!n) return;
+          const lowerName = n.toLowerCase();
+          if (seenNames.has(lowerName)) return;
+          seenNames.add(lowerName);
+          out.push({{ name: n, scope: "", type: null, xrefs: [] }});
         }});
         return out;
       }}
@@ -3172,8 +3182,8 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           iriToId.set(nid, nid);
           const syns = extractSynonyms(raw);
           const xrs = extractXrefs(raw);
-          const cmts = extractComments(raw);
-          const cons = extractConsider(raw);
+          const cmts = extractAnnotationList(raw, "comment");
+          const cons = extractAnnotationList(raw, "consider");
           let subsets = (prev && prev.subsets) ? [...prev.subsets] : [];
           if (Array.isArray(raw.in_subset)) {{
             subsets = raw.in_subset.map(cleanScalarText).filter(Boolean);
@@ -3302,8 +3312,8 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         }});
         const connected = new Set([targetId]);
         const compQueue = [targetId];
-        while (compQueue.length) {{
-          const cur = compQueue.shift();
+        for (let head = 0; head < compQueue.length; head++) {{
+          const cur = compQueue[head];
           undirectedAdj.get(cur).forEach(nxt => {{
             if (!connected.has(nxt)) {{ connected.add(nxt); compQueue.push(nxt); }}
           }});
@@ -3326,24 +3336,24 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         // Depth via bidirectional BFS from targetId, plus side-branch propagation.
         const visitedUp = new Set([targetId]);
         let queue = [[targetId, 0]];
-        while (queue.length) {{
-          const [cur, d] = queue.shift();
+        for (let head = 0; head < queue.length; head++) {{
+          const [cur, d] = queue[head];
           incoming.get(cur).forEach(pid => {{
             if (!visitedUp.has(pid)) {{ visitedUp.add(pid); nodesById.get(pid).depth = d - 1; queue.push([pid, d - 1]); }}
           }});
         }}
         const visitedDown = new Set([targetId]);
         queue = [[targetId, 0]];
-        while (queue.length) {{
-          const [cur, d] = queue.shift();
+        for (let head = 0; head < queue.length; head++) {{
+          const [cur, d] = queue[head];
           outgoing.get(cur).forEach(cid => {{
             if (!visitedDown.has(cid) && !visitedUp.has(cid)) {{ visitedDown.add(cid); nodesById.get(cid).depth = d + 1; queue.push([cid, d + 1]); }}
           }});
         }}
         const assigned = new Set([...visitedUp, ...visitedDown]);
         const sideQueue = Array.from(assigned).sort((a, b) => (Math.abs(nodesById.get(a).depth) - Math.abs(nodesById.get(b).depth)) || cmpStr(a, b));
-        while (sideQueue.length) {{
-          const cur = sideQueue.shift();
+        for (let head = 0; head < sideQueue.length; head++) {{
+          const cur = sideQueue[head];
           const curD = nodesById.get(cur).depth;
           outgoing.get(cur).forEach(cid => {{
             if (!assigned.has(cid)) {{ assigned.add(cid); nodesById.get(cid).depth = curD + 1; sideQueue.push(cid); }}
@@ -3360,18 +3370,28 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         const pathPairs = new Set();
         tops.forEach(rid => {{
           if (rid === targetId) {{ rootPaths.push([targetId]); return; }}
-          const q = [[rid]];
-          const seen = new Set([rid]);
-          while (q.length) {{
-            const path = q.shift();
-            const last = path[path.length - 1];
-            if (last === targetId) {{
-              rootPaths.push(path);
-              path.forEach(id => {{ nodesById.get(id).on_root_path = true; }});
-              for (let i = 0; i < path.length - 1; i++) pathPairs.add(path[i] + "|" + path[i + 1]);
-              break;
+          if (!visitedUp.has(rid)) return;
+          const q = [rid];
+          const prev = new Map([[rid, null]]);
+          for (let head = 0; head < q.length; head++) {{
+            const cur = q[head];
+            let reached = false;
+            for (const nxt of outgoing.get(cur)) {{
+              if (!visitedUp.has(nxt) || prev.has(nxt)) continue;
+              prev.set(nxt, cur);
+              if (nxt === targetId) {{
+                const path = [];
+                for (let node = targetId; node !== null; node = prev.get(node)) path.push(node);
+                path.reverse();
+                rootPaths.push(path);
+                path.forEach(id => {{ nodesById.get(id).on_root_path = true; }});
+                for (let i = 0; i < path.length - 1; i++) pathPairs.add(path[i] + "|" + path[i + 1]);
+                reached = true;
+                break;
+              }}
+              q.push(nxt);
             }}
-            outgoing.get(last).forEach(n => {{ if (!seen.has(n)) {{ seen.add(n); q.push(path.concat([n])); }} }});
+            if (reached) break;
           }}
         }});
         nodesById.get(targetId).on_root_path = true;
@@ -3387,20 +3407,24 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           n.children = outgoing.get(id).map(cid => ({{ id: cid, label: nodesById.get(cid).label, relation: typeLookup.get(id + "|" + cid) }}));
         }});
 
+        const cmpByLabel = (a, b) => cmpStr(nodesById.get(a).label.toLowerCase(), nodesById.get(b).label.toLowerCase()) || cmpStr(a, b);
+        const sortedOutgoing = new Map();
+        outgoing.forEach((cids, id) => sortedOutgoing.set(id, [...cids].sort(cmpByLabel)));
+        const hardNodeCap = MAX_TREE_NODES * 2;
+        const pathVisited = new Set();
         let treeNodeCount = 0;
-        function buildTree(id, rel, visited, depth) {{
+        function buildTree(id, rel, depth) {{
           treeNodeCount += 1;
           const n = nodesById.get(id);
           const kids = [];
-          if (depth < MAX_TREE_DEPTH) {{
-            const childIds = outgoing.get(id)
-              .filter(c => !visited.has(c))
-              .sort((a, b) => cmpStr(nodesById.get(a).label.toLowerCase(), nodesById.get(b).label.toLowerCase()) || cmpStr(a, b));
-            for (const c of childIds) {{
-              if (treeNodeCount >= MAX_TREE_NODES && !(nodesById.get(c).on_root_path && treeNodeCount < MAX_TREE_NODES * 2)) {{
-                continue;
-              }}
-              kids.push(buildTree(c, typeLookup.get(id + "|" + c), new Set([...visited, c]), depth + 1));
+          if (depth < MAX_TREE_DEPTH && treeNodeCount < hardNodeCap) {{
+            for (const c of sortedOutgoing.get(id)) {{
+              if (treeNodeCount >= hardNodeCap) break;
+              if (pathVisited.has(c)) continue;
+              if (treeNodeCount >= MAX_TREE_NODES && !nodesById.get(c).on_root_path) continue;
+              pathVisited.add(c);
+              kids.push(buildTree(c, typeLookup.get(id + "|" + c), depth + 1));
+              pathVisited.delete(c);
             }}
           }}
           return {{
@@ -3418,9 +3442,12 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
             children: kids
           }};
         }}
-        const trees = [...tops]
-          .sort((a, b) => cmpStr(nodesById.get(a).label.toLowerCase(), nodesById.get(b).label.toLowerCase()) || cmpStr(a, b))
-          .map(rid => buildTree(rid, "root", new Set([rid]), 0));
+        const trees = [...tops].sort(cmpByLabel).map(rid => {{
+          pathVisited.add(rid);
+          const tree = buildTree(rid, "root", 0);
+          pathVisited.delete(rid);
+          return tree;
+        }});
 
         const nodesList = Array.from(nodesById.values()).sort((a, b) => (a.depth - b.depth) || cmpStr(a.label.toLowerCase(), b.label.toLowerCase()) || cmpStr(a.id, b.id));
         const target = nodesById.get(targetId);
@@ -3512,7 +3539,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         // Processed hierarchy_graph.json / pipeline payload: use as-is, with only
         // the metadata contained in the file itself.
         if (parsed.target_term && Array.isArray(parsed.nodes) && Array.isArray(parsed.edges)) {{
-          const copy = JSON.parse(JSON.stringify(parsed));
+          const copy = {{ ...parsed }};
           delete copy.examples;
           delete copy.presets;
           delete copy.__key;

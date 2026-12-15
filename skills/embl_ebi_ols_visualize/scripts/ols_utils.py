@@ -22,6 +22,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import threading
 import time
@@ -48,10 +49,10 @@ if not LOGGER.handlers:
 
 _DEFAULT_BASE_URL = "https://www.ebi.ac.uk/ols4/api"
 MAX_RETRY_AFTER_SECONDS: float = 60.0
+_TRANSIENT_HTTP_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _ONTOLOGY_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _OBO_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 _OBO_LOCAL_RE = re.compile(r"[A-Za-z0-9._-]+")
-_ASCII_DIGITS_RE = re.compile(r"[0-9]+")
 
 
 def validate_http_url(url: str, label: str = "URL") -> str:
@@ -82,6 +83,40 @@ def validate_ontology_slug(ontology: str) -> str:
         "hyphens, or underscores."
     )
   return slug
+
+
+def validate_ontology_filter(ontology: str) -> str:
+  """Validates one or more comma-separated OLS4 ontology slugs."""
+  slugs = [item.strip() for item in ontology.split(",") if item.strip()]
+  if not slugs:
+    raise ValueError("--ontology must not be empty or whitespace.")
+  return ",".join(validate_ontology_slug(s) for s in slugs)
+
+
+def build_search_params(
+    query: str,
+    *,
+    ontology: str | None = None,
+    rows: int = 10,
+    start: int = 0,
+    query_label: str = "Search query",
+) -> dict[str, Any]:
+  """Validates common query/pagination/ontology parameters for OLS4 search endpoints."""
+  if not query or not query.strip():
+    raise ValueError(f"{query_label} (--query) must be a non-empty string.")
+  if rows < 1:
+    raise ValueError("--rows must be >= 1.")
+  if start < 0:
+    raise ValueError("--start must be >= 0.")
+
+  params: dict[str, Any] = {
+      "q": query.strip(),
+      "rows": rows,
+      "start": start,
+  }
+  if ontology is not None:
+    params["ontology"] = validate_ontology_filter(ontology)
+  return params
 
 
 def _parse_base_url(raw: Any) -> str:
@@ -127,31 +162,36 @@ def _parse_int_setting(val: Any, name: str, *, min_value: int) -> int:
 
 
 def _init_setting(env_name: str, default: Any, parser: Any) -> Any:
-  raw = os.environ[env_name] if env_name in os.environ else default
+  # Defer invalid-env failures until request time so CLI --help / imports never crash.
+  raw = os.environ.get(env_name, default)
   try:
     return parser(raw)
   except ValueError:
     return raw
 
 
+def _parse_rate_limit_delay(val: Any) -> float:
+  return _parse_float_setting(val, "OLS4_RATE_LIMIT_DELAY", min_value=0.0)
+
+
+def _parse_timeout_seconds(val: Any) -> float:
+  return _parse_float_setting(
+      val, "OLS4_TIMEOUT_SECONDS", min_value=0.0, exclusive_min=True
+  )
+
+
+def _parse_max_retries(val: Any) -> int:
+  return _parse_int_setting(val, "OLS4_MAX_RETRIES", min_value=1)
+
+
 BASE_URL: Any = _init_setting("OLS4_BASE_URL", _DEFAULT_BASE_URL, _parse_base_url)
 RATE_LIMIT_DELAY: Any = _init_setting(
-    "OLS4_RATE_LIMIT_DELAY",
-    "0.2",
-    lambda v: _parse_float_setting(v, "OLS4_RATE_LIMIT_DELAY", min_value=0.0),
+    "OLS4_RATE_LIMIT_DELAY", "0.2", _parse_rate_limit_delay
 )
 DEFAULT_TIMEOUT_SECONDS: Any = _init_setting(
-    "OLS4_TIMEOUT_SECONDS",
-    "30.0",
-    lambda v: _parse_float_setting(
-        v, "OLS4_TIMEOUT_SECONDS", min_value=0.0, exclusive_min=True
-    ),
+    "OLS4_TIMEOUT_SECONDS", "30.0", _parse_timeout_seconds
 )
-MAX_RETRIES: Any = _init_setting(
-    "OLS4_MAX_RETRIES",
-    "3",
-    lambda v: _parse_int_setting(v, "OLS4_MAX_RETRIES", min_value=1),
-)
+MAX_RETRIES: Any = _init_setting("OLS4_MAX_RETRIES", "3", _parse_max_retries)
 USER_AGENT = (
     "embl-ebi-ols-visualize/1.0 "
     "(EMBL-EBI-OLS4-Client; +https://www.ebi.ac.uk/ols4/api-docs)"
@@ -181,7 +221,7 @@ OBO_PREFIX_TO_ONTOLOGY: dict[str, str] = {
     "RO": "ro",
 }
 
-VALID_TERM_RELATIONS: tuple[str, ...] = (
+TERM_LIST_RELATIONS: tuple[str, ...] = (
     "parents",
     "children",
     "ancestors",
@@ -190,8 +230,9 @@ VALID_TERM_RELATIONS: tuple[str, ...] = (
     "hierarchicalChildren",
     "hierarchicalAncestors",
     "hierarchicalDescendants",
-    "graph",
 )
+
+VALID_TERM_RELATIONS: tuple[str, ...] = TERM_LIST_RELATIONS + ("graph",)
 
 LICENSE_NOTICE_TEXT = (
     "Notification: Please check the EMBL-EBI OLS terms of use and licensing at "
@@ -218,6 +259,23 @@ SCIENTIFIC_DISCLAIMER = (
     "participating consortiums, and must be independently verified for "
     "clinical diagnostic or medical treatment decisions."
 )
+
+
+def utc_now_iso() -> str:
+  """Returns the current UTC timestamp formatted as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`)."""
+  return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def provenance_metadata() -> dict[str, Any]:
+  """Returns standard timestamp, citation, and disclaimer fields for skill payloads."""
+  return {
+      "generated_at": utc_now_iso(),
+      "citations": [
+          {"id": "ols4_2025", "text": PRIMARY_CITATION},
+          {"id": "ols_2015", "text": ORIGINAL_CITATION},
+      ],
+      "disclaimer": SCIENTIFIC_DISCLAIMER,
+  }
 
 _LAST_REQUEST_MONOTONIC: float = 0.0
 _RATE_LIMIT_LOCK = threading.Lock()
@@ -271,6 +329,14 @@ def get_workspace_root(explicit_root: str | Path | None = None) -> Path:
   return skill_root
 
 
+def _is_nonempty_file(path: Path) -> bool:
+  try:
+    st = path.stat()
+  except OSError:
+    return False
+  return stat.S_ISREG(st.st_mode) and st.st_size > 0
+
+
 def verify_license_guard(workspace_root: str | Path | None = None) -> Path:
   """Verifies or creates `.licenses/embl_ebi_ols_visualize_LICENSE.txt`.
 
@@ -285,13 +351,12 @@ def verify_license_guard(workspace_root: str | Path | None = None) -> Path:
   primary_guard = license_dir / "embl_ebi_ols_visualize_LICENSE.txt"
   fallback_guard = license_dir / "embl_ebi_ols_LICENSE.txt"
 
-  if primary_guard.is_file() and primary_guard.stat().st_size > 0:
+  if _is_nonempty_file(primary_guard):
     return primary_guard
-  if fallback_guard.is_file() and fallback_guard.stat().st_size > 0:
+  if _is_nonempty_file(fallback_guard):
     return fallback_guard
 
-  timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-  content = f"{LICENSE_NOTICE_TEXT}\nTimestamp: {timestamp}\n"
+  content = f"{LICENSE_NOTICE_TEXT}\nTimestamp: {utc_now_iso()}\n"
 
   LOGGER.info(LICENSE_NOTICE_TEXT)
 
@@ -340,9 +405,7 @@ def normalize_obo_id(obo_id: str) -> str:
   prefix = prefix.strip().upper()
   local = local.strip()
   if (
-      not prefix
-      or not local
-      or not _OBO_PREFIX_RE.fullmatch(prefix)
+      not _OBO_PREFIX_RE.fullmatch(prefix)
       or not _OBO_LOCAL_RE.fullmatch(local)
       or ".." in local
   ):
@@ -373,23 +436,12 @@ def iri_to_obo_id(iri_or_id: str) -> str:
   if not iri_or_id:
     return ""
   text = iri_or_id.strip()
-  if text.lower().startswith(("http://", "https://")):
-    parsed = urllib.parse.urlsplit(text)
-    tail = parsed.fragment or parsed.path.rstrip("/").rsplit("/", 1)[-1]
-    if "_" in tail:
-      prefix, local = tail.split("_", 1)
-      if (
-          prefix
-          and local
-          and _OBO_PREFIX_RE.fullmatch(prefix)
-          and _OBO_LOCAL_RE.fullmatch(local)
-          and ".." not in local
-      ):
-        return f"{prefix.upper()}:{local}"
-    return tail
   try:
     return normalize_obo_id(text)
   except ValueError:
+    if text.lower().startswith(("http://", "https://")):
+      parsed = urllib.parse.urlsplit(text)
+      return parsed.fragment or parsed.path.rstrip("/").rsplit("/", 1)[-1]
     return text
 
 
@@ -425,11 +477,10 @@ def resolve_ontology(obo_id: str | None, ontology: str | None = None) -> str:
     return validate_ontology_slug(ontology)
 
   if obo_id and obo_id.strip():
-    normalized = normalize_obo_id(obo_id)
-    prefix = normalized.split(":", 1)[0].upper()
-    if prefix in OBO_PREFIX_TO_ONTOLOGY:
-      return OBO_PREFIX_TO_ONTOLOGY[prefix]
-    return validate_ontology_slug(prefix.lower())
+    prefix = normalize_obo_id(obo_id).split(":", 1)[0]
+    return validate_ontology_slug(
+        OBO_PREFIX_TO_ONTOLOGY.get(prefix, prefix.lower())
+    )
 
   raise ValueError(
       "Unable to resolve ontology: provide either --ontology or a valid --obo_id."
@@ -447,27 +498,23 @@ def resolve_entity_target(
     raise ValueError("--obo_id must not be empty or whitespace.")
   if iri is not None and not iri.strip():
     raise ValueError("--iri must not be empty or whitespace.")
-  has_obo = bool(obo_id)
-  has_iri = bool(iri)
-  if not has_obo and not has_iri:
+  if not obo_id and not iri:
     raise ValueError(
         f"Provide either --obo_id or --iri to fetch a {entity_label}."
     )
-  if has_iri:
-    target_iri = validate_http_url(str(iri), "IRI")
-    if has_obo:
-      norm_obo = normalize_obo_id(str(obo_id))
-      iri_obo = iri_to_obo_id(target_iri)
-      if iri_obo.upper() != norm_obo.upper():
-        raise ValueError(
-            f"Conflicting --obo_id '{obo_id}' and --iri '{iri}': "
-            "specify only one selector or ensure both refer to the same entity."
-        )
-    onto_slug = resolve_ontology(target_iri, ontology)
-  else:
-    target_iri = obo_id_to_iri(str(obo_id))
-    onto_slug = resolve_ontology(str(obo_id), ontology)
-  return target_iri, onto_slug
+  if not iri:
+    return obo_id_to_iri(str(obo_id)), resolve_ontology(str(obo_id), ontology)
+
+  target_iri = validate_http_url(str(iri), "IRI")
+  if obo_id:
+    norm_obo = normalize_obo_id(str(obo_id))
+    iri_obo = iri_to_obo_id(target_iri)
+    if iri_obo.upper() != norm_obo.upper():
+      raise ValueError(
+          f"Conflicting --obo_id '{obo_id}' and --iri '{iri}': "
+          "specify only one selector or ensure both refer to the same entity."
+      )
+  return target_iri, resolve_ontology(target_iri, ontology)
 
 
 def parse_relations(
@@ -495,9 +542,7 @@ def parse_relations(
 def _enforce_rate_limit() -> None:
   """Enforces a minimum delay of `RATE_LIMIT_DELAY` seconds between requests."""
   global _LAST_REQUEST_MONOTONIC
-  delay = _parse_float_setting(
-      RATE_LIMIT_DELAY, "OLS4_RATE_LIMIT_DELAY", min_value=0.0
-  )
+  delay = _parse_rate_limit_delay(RATE_LIMIT_DELAY)
   with _RATE_LIMIT_LOCK:
     now = time.monotonic()
     elapsed = now - _LAST_REQUEST_MONOTONIC
@@ -513,7 +558,7 @@ def _parse_retry_after(header_value: str | None, fallback: float) -> float:
   raw = header_value.strip()
   if not raw:
     return fallback
-  if _ASCII_DIGITS_RE.fullmatch(raw):
+  if raw.isascii() and raw.isdigit():
     delay = float(int(raw))
     return max(0.0, min(delay, MAX_RETRY_AFTER_SECONDS))
   try:
@@ -542,10 +587,11 @@ EXAMPLE_ONTOLOGY_FILES: dict[str, str] = {
 def load_json_object(path: str | Path, label: str = "JSON") -> dict[str, Any]:
   """Loads a UTF-8 (with optional BOM) JSON file and verifies top-level object type."""
   target = Path(path)
-  if not target.is_file():
-    raise FileNotFoundError(f"{label} file not found: {target}")
-  with target.open("r", encoding="utf-8-sig") as handle:
-    data = json.load(handle)
+  try:
+    with target.open("r", encoding="utf-8-sig") as handle:
+      data = json.load(handle)
+  except (FileNotFoundError, IsADirectoryError) as exc:
+    raise FileNotFoundError(f"{label} file not found: {target}") from exc
   if not isinstance(data, dict):
     raise ValueError(
         f"{label} file '{target}' must contain a JSON object, got {type(data).__name__}."
@@ -575,12 +621,7 @@ def load_example_data(filename: str) -> dict[str, Any]:
 def _http_get(request_url: str, headers: dict[str, str]) -> Any:
   """Performs a single HTTP GET against the live API and parses JSON."""
   safe_url = validate_http_url(request_url, "request URL")
-  timeout = _parse_float_setting(
-      DEFAULT_TIMEOUT_SECONDS,
-      "OLS4_TIMEOUT_SECONDS",
-      min_value=0.0,
-      exclusive_min=True,
-  )
+  timeout = _parse_timeout_seconds(DEFAULT_TIMEOUT_SECONDS)
   if HAS_POLITE_HTTP and hasattr(polite_http, "get_json"):
     try:
       return polite_http.get_json(  # type: ignore[no-any-return]
@@ -603,6 +644,33 @@ def _http_get(request_url: str, headers: dict[str, str]) -> Any:
     return json.loads(raw_bytes.decode("utf-8"))
 
 
+def _build_request_url(
+    url: str, params: dict[str, Any] | None, base_url: str
+) -> str:
+  raw_url = url.strip() if isinstance(url, str) else ""
+  if not raw_url:
+    raise ValueError("Request URL must be a non-empty string.")
+  parsed_url = urllib.parse.urlsplit(raw_url)
+  if parsed_url.scheme or parsed_url.netloc:
+    full_url = validate_http_url(raw_url, "request URL")
+  else:
+    full_url = validate_http_url(f"{base_url}/{raw_url.lstrip('/')}", "request URL")
+
+  if not params:
+    return full_url
+
+  clean_params = {
+      k: ("true" if v else "false") if isinstance(v, bool) else str(v)
+      for k, v in params.items()
+      if v is not None
+  }
+  if not clean_params:
+    return full_url
+  query_string = urllib.parse.urlencode(clean_params)
+  separator = "&" if "?" in full_url else "?"
+  return f"{full_url}{separator}{query_string}"
+
+
 def make_request(
     url: str,
     params: dict[str, Any] | None = None,
@@ -621,59 +689,28 @@ def make_request(
     RuntimeError: If the HTTP request fails after retries.
   """
   base_url = _parse_base_url(BASE_URL)
-  max_retries = _parse_int_setting(MAX_RETRIES, "OLS4_MAX_RETRIES", min_value=1)
-  _parse_float_setting(
-      DEFAULT_TIMEOUT_SECONDS,
-      "OLS4_TIMEOUT_SECONDS",
-      min_value=0.0,
-      exclusive_min=True,
-  )
-  _parse_float_setting(RATE_LIMIT_DELAY, "OLS4_RATE_LIMIT_DELAY", min_value=0.0)
+  max_retries = _parse_max_retries(MAX_RETRIES)
+  _parse_timeout_seconds(DEFAULT_TIMEOUT_SECONDS)
+  _parse_rate_limit_delay(RATE_LIMIT_DELAY)
 
-  raw_url = url.strip() if isinstance(url, str) else ""
-  if not raw_url:
-    raise ValueError("Request URL must be a non-empty string.")
-  parsed_url = urllib.parse.urlsplit(raw_url)
-  if parsed_url.scheme or parsed_url.netloc:
-    full_url = validate_http_url(raw_url, "request URL")
-  else:
-    full_url = validate_http_url(f"{base_url}/{raw_url.lstrip('/')}", "request URL")
-
+  request_url = _build_request_url(url, params, base_url)
   verify_license_guard()
-
-  clean_params: dict[str, Any] = {}
-  if params:
-    for k, v in params.items():
-      if v is not None:
-        if isinstance(v, bool):
-          clean_params[k] = "true" if v else "false"
-        else:
-          clean_params[k] = str(v)
-
-  if clean_params:
-    query_string = urllib.parse.urlencode(clean_params)
-    separator = "&" if "?" in full_url else "?"
-    request_url = f"{full_url}{separator}{query_string}"
-  else:
-    request_url = full_url
 
   headers = {
       "Accept": "application/json",
       "User-Agent": USER_AGENT,
   }
 
-  last_error: Exception | None = None
   for attempt in range(1, max_retries + 1):
     _enforce_rate_limit()
     try:
       return _http_get(request_url, headers)
     except urllib.error.HTTPError as exc:
-      last_error = exc
       status = exc.code
       reason = exc.reason
       retry_after = exc.headers.get("Retry-After") if exc.headers else None
       exc.close()
-      if status in (429, 500, 502, 503, 504) and attempt < max_retries:
+      if status in _TRANSIENT_HTTP_STATUSES and attempt < max_retries:
         delay = _parse_retry_after(retry_after, float(2 ** (attempt - 1)))
         LOGGER.warning(
             "Transient HTTP %d from %s (attempt %d/%d). Retrying in %.1fs.",
@@ -695,7 +732,6 @@ def make_request(
         json.JSONDecodeError,
         UnicodeDecodeError,
     ) as exc:
-      last_error = exc
       if attempt < max_retries:
         delay = float(2 ** (attempt - 1))
         LOGGER.warning(
@@ -713,7 +749,47 @@ def make_request(
           "Check network access to the EMBL-EBI OLS4 API."
       ) from exc
 
-  raise RuntimeError(f"Request failed for '{request_url}': {last_error}")
+
+def fetch_entity(
+    *,
+    endpoint: str,
+    entity_label: str,
+    valid_relations: tuple[str, ...],
+    embedded_key: str,
+    raw_relations: tuple[str, ...] = (),
+    relation_label: str = "relation",
+    obo_id: str | None = None,
+    iri: str | None = None,
+    ontology: str | None = None,
+    relations: str | list[str] | None = None,
+) -> tuple[dict[str, Any], str, list[str]]:
+  """Fetches an OLS4 entity (term/property/individual) and optional relation blocks.
+
+  Validates all inputs fail-closed before issuing any HTTP request.
+
+  Returns:
+    Tuple `(entity_data, ontology_slug, requested_relations)`.
+  """
+  requested_rels = parse_relations(relations, valid_relations, relation_label)
+  target_iri, onto_slug = resolve_entity_target(
+      obo_id, iri, ontology, entity_label
+  )
+  encoded_iri = double_encode_iri(target_iri)
+  base_url = f"{BASE_URL}/ontologies/{onto_slug}/{endpoint}/{encoded_iri}"
+
+  entity_data = make_request(base_url)
+  if requested_rels:
+    fetched_relations: dict[str, Any] = {}
+    for rel in requested_rels:
+      rel_resp = make_request(f"{base_url}/{rel}")
+      fetched_relations[rel] = (
+          rel_resp
+          if rel in raw_relations
+          else extract_embedded_list(rel_resp, embedded_key)
+      )
+    entity_data["relations"] = fetched_relations
+
+  return entity_data, onto_slug, requested_rels
 
 
 
