@@ -51,7 +51,7 @@ def suggest_ols(
   )
 
   return ols_utils.make_request(
-      f"{ols_utils.BASE_URL}/suggest",
+      "suggest",
       params=params,
   )
 
@@ -101,7 +101,9 @@ def main(argv: list[str] | None = None) -> int:
         start=args.start,
     )
     out_path = ols_utils.write_json_output(result, args.output)
-    docs = result.get("response", {}).get("docs", [])
+    resp_obj = result.get("response") if isinstance(result, dict) else None
+    raw_docs = resp_obj.get("docs") if isinstance(resp_obj, dict) else None
+    docs = raw_docs if isinstance(raw_docs, list) else []
     print(
         f"Autocomplete completed for prefix='{args.query}': "
         f"{len(docs)} suggestion(s) saved to {out_path}."

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import errno
 import http.client
 import json
 import logging
@@ -24,6 +25,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -60,12 +62,18 @@ def validate_http_url(url: str, label: str = "URL") -> str:
   if not isinstance(url, str) or not url.strip():
     raise ValueError(f"Invalid {label}: must be a non-empty http:// or https:// URL.")
   cleaned = url.strip()
-  if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+  if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
     raise ValueError(
         f"Invalid {label} '{url}': must not contain whitespace or control characters."
     )
-  parsed = urllib.parse.urlsplit(cleaned)
-  if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+  try:
+    parsed = urllib.parse.urlsplit(cleaned)
+    _ = parsed.port
+  except ValueError as exc:
+    raise ValueError(
+        f"Invalid {label} '{url}': malformed host or port ({exc})."
+    ) from exc
+  if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
     raise ValueError(
         f"Invalid {label} '{url}': must use http:// or https:// with a valid host."
     )
@@ -87,6 +95,8 @@ def validate_ontology_slug(ontology: str) -> str:
 
 def validate_ontology_filter(ontology: str) -> str:
   """Validates one or more comma-separated OLS4 ontology slugs."""
+  if not isinstance(ontology, str):
+    raise ValueError("--ontology must be a non-empty string.")
   slugs = [item.strip() for item in ontology.split(",") if item.strip()]
   if not slugs:
     raise ValueError("--ontology must not be empty or whitespace.")
@@ -102,11 +112,11 @@ def build_search_params(
     query_label: str = "Search query",
 ) -> dict[str, Any]:
   """Validates common query/pagination/ontology parameters for OLS4 search endpoints."""
-  if not query or not query.strip():
+  if not isinstance(query, str) or not query.strip():
     raise ValueError(f"{query_label} (--query) must be a non-empty string.")
-  if rows < 1:
+  if isinstance(rows, bool) or not isinstance(rows, int) or rows < 1:
     raise ValueError("--rows must be >= 1.")
-  if start < 0:
+  if isinstance(start, bool) or not isinstance(start, int) or start < 0:
     raise ValueError("--start must be >= 0.")
 
   params: dict[str, Any] = {
@@ -283,9 +293,14 @@ _RATE_LIMIT_LOCK = threading.Lock()
 
 def _build_http_only_opener() -> urllib.request.OpenerDirector:
   """Builds a urllib opener restricted strictly to HTTP/HTTPS (no File/FTP/Data handlers)."""
+  http_proxies = {
+      scheme: url
+      for scheme, url in urllib.request.getproxies().items()
+      if scheme.lower() in ("http", "https")
+  }
   opener = urllib.request.OpenerDirector()
   for handler in (
-      urllib.request.ProxyHandler(),
+      urllib.request.ProxyHandler(http_proxies),
       urllib.request.UnknownHandler(),
       urllib.request.HTTPHandler(),
       urllib.request.HTTPSHandler(),
@@ -361,13 +376,18 @@ def verify_license_guard(workspace_root: str | Path | None = None) -> Path:
   LOGGER.info(LICENSE_NOTICE_TEXT)
 
   try:
-    license_dir.mkdir(parents=True, exist_ok=True)
-    primary_guard.write_text(content, encoding="utf-8")
-  except PermissionError as exc:
-    raise PermissionError(
-        f"Cannot write license guard '{primary_guard}': {exc}. "
-        "Set OLS_WORKSPACE_ROOT to a writable directory."
-    ) from exc
+    write_text_atomic(content, primary_guard)
+  except OSError as exc:
+    if isinstance(exc, PermissionError) or exc.errno in (
+        errno.EROFS,
+        errno.EACCES,
+        errno.EPERM,
+    ):
+      raise PermissionError(
+          f"Cannot write license guard '{primary_guard}': {exc}. "
+          "Set OLS_WORKSPACE_ROOT to a writable directory."
+      ) from exc
+    raise
   return primary_guard
 
 
@@ -639,9 +659,10 @@ def _http_get(request_url: str, headers: dict[str, str]) -> Any:
     except Exception as exc:  # pylint: disable=broad-except
       raise urllib.error.URLError(f"polite_http request failed: {exc}") from exc
   req = urllib.request.Request(safe_url, headers=headers, method="GET")
-  with _HTTP_OPENER.open(req, timeout=timeout) as resp:
+  opener = _build_http_only_opener()
+  with opener.open(req, timeout=timeout) as resp:
     raw_bytes = resp.read()
-    return json.loads(raw_bytes.decode("utf-8"))
+    return json.loads(raw_bytes.decode("utf-8-sig"))
 
 
 def _build_request_url(
@@ -775,13 +796,18 @@ def fetch_entity(
       obo_id, iri, ontology, entity_label
   )
   encoded_iri = double_encode_iri(target_iri)
-  base_url = f"{BASE_URL}/ontologies/{onto_slug}/{endpoint}/{encoded_iri}"
+  rel_path = f"ontologies/{onto_slug}/{endpoint}/{encoded_iri}"
 
-  entity_data = make_request(base_url)
+  entity_data = make_request(rel_path)
+  if not isinstance(entity_data, dict):
+    raise RuntimeError(
+        f"Unexpected non-object JSON response for {entity_label} '{rel_path}': "
+        f"got {type(entity_data).__name__}."
+    )
   if requested_rels:
     fetched_relations: dict[str, Any] = {}
     for rel in requested_rels:
-      rel_resp = make_request(f"{base_url}/{rel}")
+      rel_resp = make_request(f"{rel_path}/{rel}")
       fetched_relations[rel] = (
           rel_resp
           if rel in raw_relations
@@ -805,11 +831,29 @@ def extract_embedded_list(payload: dict[str, Any], key: str) -> list[dict[str, A
   return []
 
 
-def write_json_output(data: Any, output_path: str | Path) -> Path:
-  """Writes data as formatted UTF-8 JSON to `output_path`."""
+def write_text_atomic(text: str, output_path: str | Path) -> Path:
+  """Atomically writes UTF-8 text to `output_path` via a sibling temp file."""
   target = Path(output_path)
   target.parent.mkdir(parents=True, exist_ok=True)
-  with target.open("w", encoding="utf-8") as handle:
-    json.dump(data, handle, indent=2, ensure_ascii=False)
-    handle.write("\n")
+  fd, tmp_name = tempfile.mkstemp(
+      dir=str(target.parent),
+      prefix=f".{target.name}.",
+      suffix=".tmp",
+  )
+  try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+      handle.write(text)
+    os.replace(tmp_name, target)
+  except BaseException:
+    try:
+      os.unlink(tmp_name)
+    except OSError:
+      pass
+    raise
   return target
+
+
+def write_json_output(data: Any, output_path: str | Path) -> Path:
+  """Writes data as formatted UTF-8 JSON to `output_path` atomically."""
+  serialized = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+  return write_text_atomic(serialized, output_path)

@@ -311,12 +311,38 @@ class TestSystemPipeline(unittest.TestCase):
       cfg_dir.mkdir()
       (cfg_dir / "kdeglobals").write_text(
           "[General]\nColorScheme=BreezeLight\n[RecentFiles]\nFile1=/home/u/dark_matter.pdf\n",
-          encoding="utf-8",
+          encoding="utf-8-sig",
       )
-      with mock.patch.dict(os.environ, {"GTK_THEME": ""}, clear=False), \
+      with mock.patch.dict(os.environ, {"GTK_THEME": "   "}, clear=False), \
            mock.patch.object(generate_dashboard.subprocess, "run", side_effect=FileNotFoundError), \
            mock.patch.object(generate_dashboard.Path, "home", return_value=Path(tmpdir)):
         self.assertEqual(generate_dashboard.detect_host_system_theme(), "light")
+
+  def test_pipeline_upfront_validation_and_malformed_search_docs(self) -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+      out = Path(tmpdir) / "never_created"
+      with self.assertRaises(ValueError):
+        run_pipeline.run_pipeline(output_dir=out, query="apoptosis", relations="INVALID_REL")
+      with self.assertRaises(ValueError):
+        run_pipeline.run_pipeline(output_dir=out, query="   ")
+      self.assertFalse(out.exists())
+      self.assertEqual(self.api.requested_urls, [])
+
+    with mock.patch.object(
+        run_pipeline.search_ols,
+        "search_ols",
+        return_value={"response": {"docs": [{"label": "no id"}]}},
+    ):
+      with self.assertRaises(LookupError):
+        run_pipeline.resolve_query_to_entity("apoptosis")
+
+    with mock.patch.object(
+        run_pipeline.search_ols,
+        "search_ols",
+        return_value={"response": None},
+    ):
+      with self.assertRaises(LookupError):
+        run_pipeline.resolve_query_to_entity("apoptosis")
 
   @unittest.skipUnless(shutil.which("node"), "node is required for DOM/XSS tests")
   def test_dashboard_xss_escaping_theme_toggle_and_sse_same_origin(self) -> None:
@@ -437,6 +463,10 @@ process.stdout.write(JSON.stringify({
         },
     )
     self.assertIn('data-focus-id="GO:0001&#39; onmouseover=&#39;alert(1)"', res["pipelineHtml"])
+    self.assertIn('<button type="button" class="nav-pill"', res["pipelineHtml"])
+    self.assertIn('role="tablist"', html_doc)
+    self.assertIn('role="tabpanel"', html_doc)
+    self.assertIn('id="btn-load-json" class="btn" tabindex="0" role="button"', html_doc)
     self.assertNotIn("javascript:", res["headerHref"])
     self.assertNotIn("href=", res["inspIriHtml"])
     self.assertNotIn("href=", res["inspXrefsHtml"])

@@ -53,7 +53,13 @@ def resolve_query_to_entity(
         defining=defining,
         rows=10,
     )
-    matched_docs = search_payload.get("response", {}).get("docs", [])
+    resp_obj = search_payload.get("response") if isinstance(search_payload, dict) else None
+    raw_docs = resp_obj.get("docs") if isinstance(resp_obj, dict) else None
+    matched_docs = (
+        [doc for doc in raw_docs if isinstance(doc, dict)]
+        if isinstance(raw_docs, list)
+        else []
+    )
     if matched_docs:
       break
 
@@ -67,11 +73,24 @@ def resolve_query_to_entity(
       (doc for doc in matched_docs if doc.get("is_defining_ontology")),
       matched_docs[0],
   )
-  resolved_obo_id = top_doc.get("obo_id") or ols_utils.iri_to_obo_id(
-      str(top_doc.get("iri") or "")
+  raw_iri = top_doc.get("iri")
+  resolved_iri = raw_iri.strip() if isinstance(raw_iri, str) and raw_iri.strip() else None
+  raw_obo = top_doc.get("obo_id")
+  resolved_obo_id = (
+      raw_obo.strip()
+      if isinstance(raw_obo, str) and raw_obo.strip()
+      else (ols_utils.iri_to_obo_id(resolved_iri) if resolved_iri else None)
+  ) or None
+  if not resolved_obo_id and not resolved_iri:
+    raise LookupError(
+        f"Matched OLS4 search document for query='{query}' has no usable iri or obo_id."
+    )
+  raw_onto = top_doc.get("ontology_name")
+  resolved_ontology = (
+      raw_onto.strip().lower()
+      if isinstance(raw_onto, str) and raw_onto.strip()
+      else ontology
   )
-  resolved_iri = top_doc.get("iri")
-  resolved_ontology = top_doc.get("ontology_name") or ontology
   return resolved_obo_id, resolved_iri, resolved_ontology, search_payload
 
 
@@ -98,6 +117,13 @@ def run_pipeline(
   Returns:
     Dictionary summarizing generated paths and metrics.
   """
+  if obo_id is not None and (not isinstance(obo_id, str) or not obo_id.strip()):
+    raise ValueError("--obo_id must not be empty or whitespace.")
+  if iri is not None and (not isinstance(iri, str) or not iri.strip()):
+    raise ValueError("--iri must not be empty or whitespace.")
+  if query is not None and (not isinstance(query, str) or not query.strip()):
+    raise ValueError("--query must not be empty or whitespace.")
+
   if not any([obo_id, iri, query, ontology, include_stats]):
     raise ValueError(
         "Provide at least one of --obo_id, --iri, --query, --ontology, or --stats."
@@ -105,6 +131,11 @@ def run_pipeline(
 
   if ontology is not None:
     ontology = ols_utils.validate_ontology_slug(ontology)
+
+  if obo_id or iri or query:
+    get_term.parse_relations_arg(relations)
+  if obo_id or iri:
+    ols_utils.resolve_entity_target(obo_id, iri, ontology, "term")
 
   license_guard_path = ols_utils.verify_license_guard()
   out_dir = Path(output_dir)
@@ -146,7 +177,7 @@ def run_pipeline(
         term_data, out_dir / "term.json"
     )
     if not resolved_ontology:
-      resolved_ontology = str(term_data.get("ontology_name") or "").lower() or None
+      resolved_ontology = str(term_data.get("ontology_name") or "").strip().lower() or None
 
     hierarchy_payload = visualize_hierarchy.build_hierarchy_payload(term_data)
     hierarchy_json_path = ols_utils.write_json_output(
@@ -188,10 +219,9 @@ def run_pipeline(
       graph_data=hierarchy_payload,
       ontology_data=onto_profile_payload,
   )
-  dashboard_path = out_dir / "dashboard.html"
-  dashboard_path.write_text(
+  dashboard_path = ols_utils.write_text_atomic(
       generate_dashboard.render_dashboard_html(dashboard_data),
-      encoding="utf-8",
+      out_dir / "dashboard.html",
   )
 
   return {

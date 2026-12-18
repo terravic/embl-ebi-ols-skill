@@ -17,6 +17,7 @@ import contextlib
 from datetime import datetime, timedelta, timezone
 import email.message
 from email.utils import format_datetime
+import errno
 import http.client
 import io
 import logging
@@ -171,6 +172,50 @@ class TestOlsUtilsUnit(unittest.TestCase):
     for bad_scheme in ("file:///etc/passwd", "ftp://example.com/a", "data:application/json,{}"):
       with self.assertRaises(urllib.error.URLError):
         ols_utils._HTTP_OPENER.open(bad_scheme)
+
+    for bad_url in (
+        "http://:80/api",
+        "http://user@/api",
+        "http://example.com:99999/api",
+        "http://example.com:abc/api",
+        "http://example.com/a\x7fb",
+    ):
+      with self.assertRaises(ValueError, msg=f"Should reject {bad_url!r}"):
+        ols_utils.validate_http_url(bad_url)
+
+    with mock.patch.dict(
+        os.environ,
+        {
+            "FILE_PROXY": "http://127.0.0.1:9999",
+            "FTP_PROXY": "http://127.0.0.1:9999",
+            "ALL_PROXY": "http://127.0.0.1:9999",
+            "HTTP_PROXY": "http://127.0.0.1:8888",
+        },
+        clear=False,
+    ):
+      opener = ols_utils._build_http_only_opener()
+      for bad_scheme in ("file:///etc/passwd", "ftp://example.com/a"):
+        with self.assertRaises(urllib.error.URLError):
+          opener.open(bad_scheme)
+
+    class _BomResp:
+      def __enter__(self) -> "_BomResp":
+        return self
+
+      def __exit__(self, *_args: object) -> None:
+        return None
+
+      def read(self) -> bytes:
+        return "\ufeff{\"ok\": true}".encode("utf-8")
+
+    fake_opener = mock.Mock()
+    fake_opener.open.return_value = _BomResp()
+    with mock.patch.object(ols_utils, "_build_http_only_opener", return_value=fake_opener), \
+         mock.patch.object(ols_utils, "HAS_POLITE_HTTP", False):
+      self.assertEqual(
+          ols_utils._http_get("https://www.ebi.ac.uk/ols4/api/v2/stats", {}),
+          {"ok": True},
+      )
 
     seen_urls: list[str] = []
     with mock.patch.object(ols_utils, "BASE_URL", "HTTPS://www.ebi.ac.uk/ols4/api"), \
@@ -361,23 +406,52 @@ class TestOlsUtilsUnit(unittest.TestCase):
       lic_dir.mkdir()
       fallback = lic_dir / "embl_ebi_ols_LICENSE.txt"
       fallback.write_text("accepted\n", encoding="utf-8")
-      lic_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
+      can_chmod_ro = os.name != "nt" and (not hasattr(os, "geteuid") or os.geteuid() != 0)
+      if can_chmod_ro:
+        lic_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
       try:
         guard = ols_utils.verify_license_guard(workspace_root=tmpdir)
         self.assertEqual(guard, fallback)
       finally:
-        lic_dir.chmod(stat.S_IRWXU)
+        if can_chmod_ro:
+          lic_dir.chmod(stat.S_IRWXU)
 
+    for err in (
+        PermissionError("denied"),
+        OSError(errno.EROFS, "Read-only file system"),
+    ):
+      with tempfile.TemporaryDirectory() as tmpdir:
+        with mock.patch.object(ols_utils, "write_text_atomic", side_effect=err):
+          with self.assertRaises(PermissionError) as ctx:
+            ols_utils.verify_license_guard(workspace_root=tmpdir)
+          self.assertIn("OLS_WORKSPACE_ROOT", str(ctx.exception))
+
+    if os.name != "nt" and (not hasattr(os, "geteuid") or os.geteuid() != 0):
+      with tempfile.TemporaryDirectory() as tmpdir:
+        ro = Path(tmpdir) / "ro"
+        ro.mkdir()
+        ro.chmod(stat.S_IRUSR | stat.S_IXUSR)
+        try:
+          with self.assertRaises(PermissionError) as ctx:
+            ols_utils.verify_license_guard(workspace_root=ro)
+          self.assertIn("OLS_WORKSPACE_ROOT", str(ctx.exception))
+        finally:
+          ro.chmod(stat.S_IRWXU)
+
+  def test_write_json_output_atomic_and_pagination_bool_guards(self) -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
-      ro = Path(tmpdir) / "ro"
-      ro.mkdir()
-      ro.chmod(stat.S_IRUSR | stat.S_IXUSR)
-      try:
-        with self.assertRaises(PermissionError) as ctx:
-          ols_utils.verify_license_guard(workspace_root=ro)
-        self.assertIn("OLS_WORKSPACE_ROOT", str(ctx.exception))
-      finally:
-        ro.chmod(stat.S_IRWXU)
+      target = Path(tmpdir) / "out.json"
+      ols_utils.write_json_output({"status": "original"}, target)
+      with self.assertRaises(TypeError):
+        ols_utils.write_json_output({"bad": {1, 2}}, target)
+      self.assertEqual(target.read_text(encoding="utf-8").strip(), '{\n  "status": "original"\n}')
+
+    with self.assertRaises(ValueError):
+      ols_utils.build_search_params("diabetes", rows=True)  # type: ignore[arg-type]
+    with self.assertRaises(ValueError):
+      ols_utils.build_search_params("diabetes", start=False)  # type: ignore[arg-type]
+    with self.assertRaises(ValueError):
+      ols_utils.validate_ontology_filter(123)  # type: ignore[arg-type]
 
   def test_load_example_data(self) -> None:
     nucleus = ols_utils.load_example_data("go_0005634_nucleus.json")

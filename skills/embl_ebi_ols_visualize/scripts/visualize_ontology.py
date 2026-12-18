@@ -83,7 +83,7 @@ def profile_ontology(ontology_data: dict[str, Any] | None) -> dict[str, Any] | N
 
   ontology_id = str(
       ontology_data.get("ontologyId") or config.get("namespace") or ""
-  ).lower()
+  ).strip().lower()
   preferred_prefix = str(config.get("preferredPrefix") or "")
   title = str(config.get("title") or "")
   description = str(config.get("description") or "")
@@ -102,7 +102,12 @@ def profile_ontology(ontology_data: dict[str, Any] | None) -> dict[str, Any] | N
     for r in raw_roots:
       if not isinstance(r, dict):
         continue
-      rid = r.get("obo_id") or ols_utils.iri_to_obo_id(str(r.get("iri") or ""))
+      obo_raw = r.get("obo_id")
+      rid = (
+          obo_raw.strip()
+          if isinstance(obo_raw, str) and obo_raw.strip()
+          else ols_utils.iri_to_obo_id(str(r.get("iri") or ""))
+      )
       if not rid:
         continue
       roots_norm.append({

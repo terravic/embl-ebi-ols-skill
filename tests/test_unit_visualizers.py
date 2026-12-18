@@ -356,6 +356,35 @@ class TestVisualizersUnit(unittest.TestCase):
     all_tree_ids = set().union(*(collect_tree_ids(t) for t in deep_payload["trees"]))
     self.assertIn("GO:0000015", all_tree_ids)
 
+    # Malformed non-list graph.nodes/edges, whitespace relation_type, and typed edge superseding untyped
+    malformed_graph_term = {
+        "obo_id": "TEST:10",
+        "label": 42,
+        "relations": {
+            "graph": {"nodes": 123, "edges": "bad"},
+            "hierarchicalParents": [{"obo_id": "TEST:11", "label": "p", "relation_type": "   "}],
+            "lineage": [
+                {
+                    "obo_id": "TEST:10",
+                    "parents": [{"obo_id": "TEST:11", "label": "p"}],
+                    "hierarchicalParents": [],
+                }
+            ],
+        },
+    }
+    mal_payload = visualize_hierarchy.build_hierarchy_payload(malformed_graph_term)
+    self.assertEqual(mal_payload["target_term"]["label"], "42")
+    self.assertEqual(
+        [(e["source"], e["target"], e["type"]) for e in mal_payload["edges"]],
+        [("TEST:11", "TEST:10", "subClassOf")],
+    )
+    self.assertEqual(visualize_hierarchy.normalize_relation_type("   "), "hierarchical")
+    self.assertEqual(visualize_hierarchy.normalize_relation_type(None), "hierarchical")
+
+    with self.assertRaises(ValueError):
+      generate_dashboard.assemble_dashboard_data(
+          graph_data={"target_term": "bad", "nodes": "bad"}
+      )
     # visualize_ontology string slicing, bool/float coercion, BOM, and non-object JSON
     onto_prof = visualize_ontology.profile_ontology({
         "ontologyId": "go",
@@ -480,7 +509,7 @@ process.stdout.write(JSON.stringify(window.__OLS_PROCESS_UPLOAD__(raw, "upload.j
             "graph": {
                 "nodes": [
                     {"obo_id": "GO:0005634", "label": "nucleus"},
-                    {"obo_id": "GO:0005635", "label": "nuclear envelope"},
+                    {"iri": "http://example.org/obo?v=1#GO_0005635", "label": 99},
                 ],
                 "edges": [
                     {"source": "GO_0005635", "target": "GO_0005634", "label": "part_of"}

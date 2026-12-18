@@ -31,9 +31,12 @@ def get_stats() -> dict[str, Any]:
   Returns:
     Dictionary containing global ontology, class, property, and individual counts.
   """
-  return ols_utils.make_request(
-      f"{ols_utils.BASE_URL}/v2/stats",
-  )
+  data = ols_utils.make_request("v2/stats")
+  if not isinstance(data, dict):
+    raise RuntimeError(
+        f"Unexpected non-object JSON response from 'v2/stats': got {type(data).__name__}."
+    )
+  return data
 
 
 def build_parser() -> argparse.ArgumentParser:

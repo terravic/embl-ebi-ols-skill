@@ -173,7 +173,12 @@ def canonical_node_id(item: dict[str, Any] | str) -> str | None:
     prefix, local = short_form.split("_", 1)
     if ols_utils._OBO_PREFIX_RE.fullmatch(prefix) and local.strip():  # pylint: disable=protected-access
       return f"{prefix.upper()}:{local.strip()}"
-  iri = item.get("iri") or item.get("id")
+  raw_iri = item.get("iri")
+  iri = (
+      raw_iri
+      if isinstance(raw_iri, str) and raw_iri.strip()
+      else item.get("id")
+  )
   if iri and isinstance(iri, str) and iri.strip():
     return ols_utils.iri_to_obo_id(iri) or iri.strip()
   return None
@@ -181,9 +186,11 @@ def canonical_node_id(item: dict[str, Any] | str) -> str | None:
 
 def normalize_relation_type(raw_rel: str | None) -> str:
   """Normalizes an OLS4 edge label or property URI to a semantic relation type."""
-  if not raw_rel:
+  if raw_rel is None or isinstance(raw_rel, (dict, list, bool)):
     return "hierarchical"
-  cleaned = raw_rel.strip()
+  cleaned = str(raw_rel).strip()
+  if not cleaned:
+    return "hierarchical"
   lower = cleaned.lower().replace(" ", "_")
   if lower in ("subclassof", "is_a", "is-a", "rdfs:subclassof") or cleaned.endswith(
       "#subClassOf"
@@ -374,9 +381,9 @@ def _merge_node_record(
   return {
       "id": nid,
       "iri": node_iri,
-      "label": str(raw.get("label") or prev.get("label") or nid),
-      "ontology": str(
-          raw.get("ontology_prefix")
+      "label": _clean_scalar_text(raw.get("label")) or prev.get("label") or nid,
+      "ontology": (
+          _clean_scalar_text(raw.get("ontology_prefix"))
           or prev.get("ontology")
           or (nid.split(":", 1)[0].upper() if ":" in nid else "")
       ),
@@ -620,7 +627,7 @@ def build_hierarchy_payload(
     raise ValueError(
         "Term payload has no identifier (obo_id, short_form, or iri)."
     )
-  target_label = str(term_data.get("label") or target_id)
+  target_label = _clean_scalar_text(term_data.get("label")) or target_id
   target_iri = str(term_data.get("iri") or _safe_obo_iri(target_id))
   ontology_slug = str(
       term_data.get("ontology_name")
@@ -660,9 +667,11 @@ def build_hierarchy_payload(
 
   graph_block = relations.get("graph") or term_data.get("graph")
   if isinstance(graph_block, dict):
-    for gnode in graph_block.get("nodes") or []:
-      if isinstance(gnode, dict):
-        register_node(gnode)
+    raw_graph_nodes = graph_block.get("nodes")
+    if isinstance(raw_graph_nodes, list):
+      for gnode in raw_graph_nodes:
+        if isinstance(gnode, dict):
+          register_node(gnode)
 
   raw_lineage = relations.get("lineage")
   lineage_records = (
@@ -694,9 +703,12 @@ def build_hierarchy_payload(
     if src_id not in nodes_by_id or tgt_id not in nodes_by_id:
       return
     rel_type = normalize_relation_type(raw_type)
-    # An untyped hierarchical link adds nothing if a typed edge already exists.
+    # An untyped hierarchical link adds nothing if a typed edge already exists;
+    # conversely, drop an earlier untyped placeholder once a typed edge arrives.
     if rel_type == "hierarchical" and (src_id, tgt_id) in edge_pairs:
       return
+    if rel_type != "hierarchical":
+      edges_by_key.pop((src_id, tgt_id, "hierarchical"), None)
     style_meta = classify_edge_style(rel_type)
     key = (src_id, tgt_id, rel_type)
     if key not in edges_by_key:
@@ -722,20 +734,22 @@ def build_hierarchy_payload(
   # for subClassOf / part_of). Reverse them for top-down display, except for
   # relations that already point whole -> part (e.g. has_part).
   if isinstance(graph_block, dict):
-    for gedge in graph_block.get("edges") or []:
-      if not isinstance(gedge, dict):
-        continue
-      raw_label = gedge.get("label") or gedge.get("uri")
-      if not raw_label:
-        continue
-      sid = resolve_id(str(gedge.get("source") or ""))
-      tid = resolve_id(str(gedge.get("target") or ""))
-      label_key = str(raw_label).strip().lower().replace(" ", "_")
-      uri_key = str(gedge.get("uri") or "").rsplit("/", 1)[-1].lower()
-      if label_key in INVERSE_GRAPH_RELATIONS or uri_key in INVERSE_GRAPH_RELATIONS:
-        add_edge(sid, tid, str(raw_label))
-      else:
-        add_edge(tid, sid, str(raw_label))
+    raw_graph_edges = graph_block.get("edges")
+    if isinstance(raw_graph_edges, list):
+      for gedge in raw_graph_edges:
+        if not isinstance(gedge, dict):
+          continue
+        raw_label = gedge.get("label") or gedge.get("uri")
+        if not raw_label:
+          continue
+        sid = resolve_id(str(gedge.get("source") or ""))
+        tid = resolve_id(str(gedge.get("target") or ""))
+        label_key = str(raw_label).strip().lower().replace(" ", "_")
+        uri_key = str(gedge.get("uri") or "").rsplit("/", 1)[-1].lower()
+        if label_key in INVERSE_GRAPH_RELATIONS or uri_key in INVERSE_GRAPH_RELATIONS:
+          add_edge(sid, tid, str(raw_label))
+        else:
+          add_edge(tid, sid, str(raw_label))
 
   # 2. `/parents`, `/children`, `/hierarchicalParents`, `/hierarchicalChildren`.
   _add_parent_edges(
@@ -882,6 +896,8 @@ def build_hierarchy_payload(
   is_defining = raw_defining if isinstance(raw_defining, bool) else None
   provenance = ols_utils.provenance_metadata()
 
+  base_api_url = str(ols_utils.BASE_URL).strip().rstrip("/")
+
   return {
       "title": dashboard_title,
       "source": "live",
@@ -892,7 +908,7 @@ def build_hierarchy_payload(
           "double_encoded_iri": double_encoded,
           "ontology": ontology_slug,
           "ontology_prefix": ontology_prefix,
-          "api_endpoint": f"{ols_utils.BASE_URL}/ontologies/{ontology_slug}/terms/{double_encoded}",
+          "api_endpoint": f"{base_api_url}/ontologies/{ontology_slug}/terms/{double_encoded}",
           "raw_synonym_count": (
               (len(raw_syns) if isinstance(raw_syns, list) else 0)
               + (len(raw_obo_syns) if isinstance(raw_obo_syns, list) else 0)

@@ -81,8 +81,17 @@ def search_ols(
       start=start,
       query_label="Search query",
   )
-  if entity_type:
-    params["type"] = entity_type.strip().lower()
+  if entity_type is not None:
+    if not isinstance(entity_type, str) or not entity_type.strip():
+      raise ValueError(
+          f"Invalid --type '{entity_type}'. Supported values: {', '.join(VALID_ENTITY_TYPES)}."
+      )
+    norm_type = entity_type.strip().lower()
+    if norm_type not in VALID_ENTITY_TYPES:
+      raise ValueError(
+          f"Unsupported --type '{entity_type}'. Supported values: {', '.join(VALID_ENTITY_TYPES)}."
+      )
+    params["type"] = norm_type
   if exact:
     params["exact"] = True
   if defining:
@@ -97,7 +106,7 @@ def search_ols(
     params["allChildrenOf"] = _normalize_parent_filter(all_children_of)
 
   return ols_utils.make_request(
-      f"{ols_utils.BASE_URL}/search",
+      "search",
       params=params,
   )
 
@@ -190,8 +199,10 @@ def main(argv: list[str] | None = None) -> int:
         start=args.start,
     )
     out_path = ols_utils.write_json_output(result, args.output)
-    docs = result.get("response", {}).get("docs", [])
-    num_found = result.get("response", {}).get("numFound", len(docs))
+    resp_obj = result.get("response") if isinstance(result, dict) else None
+    raw_docs = resp_obj.get("docs") if isinstance(resp_obj, dict) else None
+    docs = raw_docs if isinstance(raw_docs, list) else []
+    num_found = resp_obj.get("numFound", len(docs)) if isinstance(resp_obj, dict) else len(docs)
     print(
         f"Search completed for query='{args.query}': {num_found} total match(es), "
         f"{len(docs)} returned. Saved to {out_path}."

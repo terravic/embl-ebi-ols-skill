@@ -41,7 +41,7 @@ _SAFE_JSON_TRANS = str.maketrans({
 
 
 def _theme_from_gtk_env() -> str | None:
-  gtk_theme = os.environ.get("GTK_THEME", "")
+  gtk_theme = os.environ.get("GTK_THEME", "").strip()
   if not gtk_theme:
     return None
   return "dark" if "dark" in gtk_theme.lower() else "light"
@@ -74,7 +74,7 @@ def _theme_from_gsettings() -> str | None:
 def _theme_from_kdeglobals() -> str | None:
   kde_cfg = Path.home() / ".config" / "kdeglobals"
   try:
-    kde_raw = kde_cfg.read_text(encoding="utf-8", errors="replace")
+    kde_raw = kde_cfg.read_text(encoding="utf-8-sig", errors="replace")
   except OSError:
     return None
   kde_parser = configparser.ConfigParser(interpolation=None, strict=False)
@@ -217,9 +217,17 @@ def assemble_dashboard_data(
   elif ontology_data and isinstance(ontology_data.get("repository_stats"), dict):
     repo_stats = ontology_data["repository_stats"]
 
-  if graph_data and "target_term" in graph_data and "nodes" in graph_data:
+  def _is_processed_graph(obj: dict[str, Any] | None) -> bool:
+    if not obj or "target_term" not in obj or "nodes" not in obj:
+      return False
+    target_val = obj.get("target_term")
+    return (target_val is None or isinstance(target_val, dict)) and isinstance(
+        obj.get("nodes"), list
+    )
+
+  if _is_processed_graph(graph_data):
     payload = dict(graph_data)
-  elif term_data and "target_term" in term_data and "nodes" in term_data:
+  elif _is_processed_graph(term_data):
     payload = dict(term_data)
   elif term_data:
     merged_term = dict(term_data)
@@ -245,7 +253,8 @@ def assemble_dashboard_data(
   payload["system_theme"] = detect_host_system_theme()
   payload.update(ols_utils.provenance_metadata())
 
-  active_id = str((payload.get("target_term") or {}).get("id") or "")
+  raw_target = payload.get("target_term")
+  active_id = str(raw_target.get("id") or "") if isinstance(raw_target, dict) else ""
   payload["examples"] = _load_example_datasets(active_target_id=active_id)
   return payload
 
@@ -255,7 +264,8 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
   page_title = html.escape(
       str(dashboard_data.get("title") or "EMBL-EBI OLS Hierarchy Explorer")
   )
-  target = dashboard_data.get("target_term") or {}
+  raw_target = dashboard_data.get("target_term")
+  target = raw_target if isinstance(raw_target, dict) else {}
   target_id = html.escape(str(target.get("id") or ""))
   target_label = html.escape(
       str(target.get("label") or target.get("id") or dashboard_data.get("title") or "")
@@ -705,6 +715,11 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
       letter-spacing: 0.04em;
     }}
 
+    .btn:focus-visible, .theme-icon-btn:focus-visible, .nav-pill:focus-visible {{
+      outline: 2px solid var(--viz-teal);
+      outline-offset: 2px;
+    }}
+
     .nav-pill {{
       display: inline-block;
       margin: 0.14rem 0.22rem 0.14rem 0;
@@ -715,6 +730,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
       font-size: 0.72rem;
+      line-height: inherit;
       color: var(--viz-teal);
       cursor: pointer;
       text-decoration: none;
@@ -796,13 +812,13 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
 
     <div class="controls-bar">
       <select id="dataset-selector" class="select-box" aria-label="Select processed ontology dataset"></select>
-      <label for="file-input-json" class="btn" title="Load a processed term.json or hierarchy_graph.json file">
+      <label for="file-input-json" id="btn-load-json" class="btn" tabindex="0" role="button" title="Load a processed term.json or hierarchy_graph.json file">
         Load JSON
       </label>
       <input type="file" id="file-input-json" accept=".json,application/json" style="display:none;" />
       <span class="badge status-critical" id="upload-error" role="alert" style="display:none;"></span>
       <input type="text" id="node-search-input" class="input-box" placeholder="Filter nodes..." aria-label="Filter nodes" />
-      <button type="button" class="btn" id="btn-trace-root">Root Path</button>
+      <button type="button" class="btn" id="btn-trace-root" aria-pressed="false">Root Path</button>
       <button type="button" class="btn" id="btn-reset-zoom">Reset View</button>
 
       <!-- Three-Icon Theme Selector (Light, Dark, System) -->
@@ -868,40 +884,40 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
   <main class="workspace-bento">
     <div class="stage-column">
       <div class="stage-toolbar">
-        <div style="display:flex; flex-wrap:wrap; gap:0.35rem;">
-          <button type="button" class="btn active" id="tab-btn-3d" data-tab="3d">3D Network</button>
-          <button type="button" class="btn" id="tab-btn-dag" data-tab="dag">2D Hierarchy</button>
-          <button type="button" class="btn" id="tab-btn-tree" data-tab="tree">Lineage Tree</button>
-          <button type="button" class="btn" id="tab-btn-pipeline" data-tab="pipeline">Data Pipeline</button>
-          <button type="button" class="btn" id="tab-btn-metrics" data-tab="metrics">Corpus Metrics</button>
+        <div style="display:flex; flex-wrap:wrap; gap:0.35rem;" role="tablist" aria-label="Dashboard Views">
+          <button type="button" class="btn active" id="tab-btn-3d" data-tab="3d" role="tab" aria-selected="true" aria-controls="panel-3d">3D Network</button>
+          <button type="button" class="btn" id="tab-btn-dag" data-tab="dag" role="tab" aria-selected="false" aria-controls="panel-dag">2D Hierarchy</button>
+          <button type="button" class="btn" id="tab-btn-tree" data-tab="tree" role="tab" aria-selected="false" aria-controls="panel-tree">Lineage Tree</button>
+          <button type="button" class="btn" id="tab-btn-pipeline" data-tab="pipeline" role="tab" aria-selected="false" aria-controls="panel-pipeline">Data Pipeline</button>
+          <button type="button" class="btn" id="tab-btn-metrics" data-tab="metrics" role="tab" aria-selected="false" aria-controls="panel-metrics">Corpus Metrics</button>
         </div>
         <div class="legend-bar" aria-label="Relational Legend">
           <span class="legend-item">
-            <svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke="#0D9488" stroke-width="2.5"/></svg>
+            <svg width="22" height="8" aria-hidden="true"><line x1="0" y1="4" x2="22" y2="4" stroke="#0D9488" stroke-width="2.5"/></svg>
             is_a
           </span>
           <span class="legend-item">
-            <svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke="#D97706" stroke-width="2.5" stroke-dasharray="5,3"/></svg>
+            <svg width="22" height="8" aria-hidden="true"><line x1="0" y1="4" x2="22" y2="4" stroke="#D97706" stroke-width="2.5" stroke-dasharray="5,3"/></svg>
             part_of
           </span>
           <span class="legend-item">
-            <svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke="#059669" stroke-width="2.5" stroke-dasharray="7,3"/></svg>
+            <svg width="22" height="8" aria-hidden="true"><line x1="0" y1="4" x2="22" y2="4" stroke="#059669" stroke-width="2.5" stroke-dasharray="7,3"/></svg>
             develops_from
           </span>
           <span class="legend-item">
-            <svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke="#4F46E5" stroke-width="2.5" stroke-dasharray="3,3"/></svg>
+            <svg width="22" height="8" aria-hidden="true"><line x1="0" y1="4" x2="22" y2="4" stroke="#4F46E5" stroke-width="2.5" stroke-dasharray="3,3"/></svg>
             located_in
           </span>
           <span class="legend-item">
-            <svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke="#E11D48" stroke-width="2.5" stroke-dasharray="3,3"/></svg>
+            <svg width="22" height="8" aria-hidden="true"><line x1="0" y1="4" x2="22" y2="4" stroke="#E11D48" stroke-width="2.5" stroke-dasharray="3,3"/></svg>
             regulates
           </span>
           <span class="legend-item">
-            <svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke="#D97706" stroke-width="2.5" stroke-dasharray="2,3"/></svg>
+            <svg width="22" height="8" aria-hidden="true"><line x1="0" y1="4" x2="22" y2="4" stroke="#D97706" stroke-width="2.5" stroke-dasharray="2,3"/></svg>
             hierarchical (unspecified)
           </span>
           <span class="legend-item">
-            <svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke="#78716C" stroke-width="2.5" stroke-dasharray="4,3"/></svg>
+            <svg width="22" height="8" aria-hidden="true"><line x1="0" y1="4" x2="22" y2="4" stroke="#78716C" stroke-width="2.5" stroke-dasharray="4,3"/></svg>
             other
           </span>
         </div>
@@ -916,31 +932,31 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         <div id="graph-tooltip" class="graph-tooltip"></div>
 
         <!-- View 1: Structural Data Diagram -->
-        <div id="panel-3d" class="view-panel active">
+        <div id="panel-3d" class="view-panel active" role="tabpanel" aria-labelledby="tab-btn-3d">
           <div class="overlay-controls">
-            <button type="button" class="btn active" id="btn-3d-rotate">Auto-Rotate</button>
+            <button type="button" class="btn active" id="btn-3d-rotate" aria-pressed="true">Auto-Rotate</button>
             <button type="button" class="btn" id="btn-3d-reset">Reset Camera</button>
           </div>
           <div id="network-3d-mount" style="width:100%; height:560px; position:relative; display:block;"></div>
         </div>
 
         <!-- View 2: Interactive Relationship Node Map -->
-        <div id="panel-dag" class="view-panel">
+        <div id="panel-dag" class="view-panel" role="tabpanel" aria-labelledby="tab-btn-dag">
           <svg id="dag-svg" width="100%" height="560" style="display:block; background:transparent;"></svg>
         </div>
 
         <!-- View 3: Lineage Tree -->
-        <div id="panel-tree" class="view-panel">
+        <div id="panel-tree" class="view-panel" role="tabpanel" aria-labelledby="tab-btn-tree">
           <svg id="tree-svg" width="100%" height="560" style="display:block; background:transparent;"></svg>
         </div>
 
         <!-- View 4: Data Pipeline -->
-        <div id="panel-pipeline" class="view-panel" style="overflow-y:auto; max-height:560px;">
+        <div id="panel-pipeline" class="view-panel" role="tabpanel" aria-labelledby="tab-btn-pipeline" style="overflow-y:auto; max-height:560px;">
           <div id="pipeline-content"></div>
         </div>
 
         <!-- View 5: Corpus Metrics -->
-        <div id="panel-metrics" class="view-panel" style="overflow-y:auto; max-height:560px;">
+        <div id="panel-metrics" class="view-panel" role="tabpanel" aria-labelledby="tab-btn-metrics" style="overflow-y:auto; max-height:560px;">
           <div id="metrics-content"></div>
         </div>
       </div>
@@ -1057,6 +1073,8 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
       // Viewport preservation state for incremental updates
       let dagZoomTransform = null;
       let treeZoomTransform = null;
+      let dagFittedToVisible = false;
+      let treeFittedToVisible = false;
       let collapsedTreeIds = new Set();
 
       function escapeHtml(str) {{
@@ -1070,7 +1088,14 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
 
       function safeHttpUrl(raw) {{
         const s = String(raw || "").trim();
-        return /^https?:\\/\\//i.test(s) ? s : "";
+        if (!s || /[\\s\\x00-\\x1f\\x7f]/.test(s)) return "";
+        try {{
+          const parsed = new URL(s);
+          if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname) {{
+            return s;
+          }}
+        }} catch (_) {{}}
+        return "";
       }}
 
       const OTHER_RELATION_COLOR = "#78716C";
@@ -1248,30 +1273,46 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         const prevInspScroll = preserveViewport && inspDrawer ? inspDrawer.scrollTop : 0;
         const prevPositions2D = new Map(nodes.map(n => [n.id, {{ x: n.x, y: n.y }}]));
 
+        if (!preserveViewport) {{
+          hoveredNode3d = null;
+          dagZoomTransform = null;
+          treeZoomTransform = null;
+          dagFittedToVisible = false;
+          treeFittedToVisible = false;
+          collapsedTreeIds.clear();
+          treeStateInitialized = false;
+          const tip = document.getElementById("graph-tooltip");
+          if (tip) tip.style.display = "none";
+        }}
+
         activeData = payload;
-        nodes = (Array.isArray(payload.nodes) ? payload.nodes : []).map(n => {{
-          const copy = {{ ...n }};
-          if (preserveViewport && prevPositions2D.has(copy.id)) {{
-            const prev = prevPositions2D.get(copy.id);
-            copy.x = prev.x;
-            copy.y = prev.y;
-          }}
-          return copy;
-        }});
-        edges = (Array.isArray(payload.edges) ? payload.edges : []).map(e => {{
-          const copy = {{ ...e }};
-          const relColor = resolveRelationColor(copy.type);
-          copy.style = {{
-            ...(copy.style || {{}}),
-            stroke: relColor,
-            color: relColor
-          }};
-          return copy;
-        }});
+        nodes = (Array.isArray(payload.nodes) ? payload.nodes : [])
+          .filter(n => n && typeof n === "object")
+          .map(n => {{
+            const copy = {{ ...n }};
+            if (preserveViewport && prevPositions2D.has(copy.id)) {{
+              const prev = prevPositions2D.get(copy.id);
+              copy.x = prev.x;
+              copy.y = prev.y;
+            }}
+            return copy;
+          }});
+        edges = (Array.isArray(payload.edges) ? payload.edges : [])
+          .filter(e => e && typeof e === "object")
+          .map(e => {{
+            const copy = {{ ...e }};
+            const relColor = resolveRelationColor(copy.type);
+            copy.style = {{
+              ...(copy.style || {{}}),
+              stroke: relColor,
+              color: relColor
+            }};
+            return copy;
+          }});
         const rawTrees = Array.isArray(payload.trees) ? payload.trees : (payload.tree ? [payload.tree] : []);
-        treesData = [...rawTrees];
-        metrics = payload.metrics || {{}};
-        targetTerm = payload.target_term || {{}};
+        treesData = rawTrees.filter(t => t && typeof t === "object");
+        metrics = (payload.metrics && typeof payload.metrics === "object") ? payload.metrics : {{}};
+        targetTerm = (payload.target_term && typeof payload.target_term === "object" && !Array.isArray(payload.target_term)) ? payload.target_term : {{}};
         nodeMap = new Map(nodes.map(n => [n.id, n]));
 
         if (!preserveViewport || !selectedNodeId || !nodeMap.has(selectedNodeId)) {{
@@ -1384,7 +1425,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
             return path.map(pid => {{
               const pn = nodeMap.get(pid);
               const plabel = pn ? pn.label : pid;
-              return '<span class="nav-pill" data-focus-id="' + escapeHtml(pid) + '">' + escapeHtml(plabel) + ' (' + escapeHtml(pid) + ')</span>';
+              return '<button type="button" class="nav-pill" data-focus-id="' + escapeHtml(pid) + '">' + escapeHtml(plabel) + ' (' + escapeHtml(pid) + ')</button>';
             }}).join(" -&gt; ");
           }}).join("<br/>");
         }} else {{
@@ -1395,7 +1436,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         const parentsEl = document.getElementById("insp-parents");
         if (parents.length > 0) {{
           parentsEl.innerHTML = parents.map(p => {{
-            return '<span class="nav-pill" data-focus-id="' + escapeHtml(p.id) + '">[' + escapeHtml(p.relation || "subClassOf") + '] ' + escapeHtml(p.label) + ' (' + escapeHtml(p.id) + ')</span>';
+            return '<button type="button" class="nav-pill" data-focus-id="' + escapeHtml(p.id) + '">[' + escapeHtml(p.relation || "subClassOf") + '] ' + escapeHtml(p.label) + ' (' + escapeHtml(p.id) + ')</button>';
           }}).join("");
         }} else {{
           parentsEl.innerHTML = '<span class="mono-val" style="font-size:0.74rem; color:var(--text-muted);">None</span>';
@@ -1405,7 +1446,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         const childrenEl = document.getElementById("insp-children");
         if (children.length > 0) {{
           childrenEl.innerHTML = children.map(c => {{
-            return '<span class="nav-pill" data-focus-id="' + escapeHtml(c.id) + '">[' + escapeHtml(c.relation || "subClassOf") + '] ' + escapeHtml(c.label) + ' (' + escapeHtml(c.id) + ')</span>';
+            return '<button type="button" class="nav-pill" data-focus-id="' + escapeHtml(c.id) + '">[' + escapeHtml(c.relation || "subClassOf") + '] ' + escapeHtml(c.label) + ' (' + escapeHtml(c.id) + ')</button>';
           }}).join("");
         }} else {{
           childrenEl.innerHTML = '<span class="mono-val" style="font-size:0.74rem; color:var(--text-muted);">None</span>';
@@ -1475,7 +1516,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
             ? "<span class='badge status-critical'>Obsolete</span>"
             : (n.is_target ? "<span class='badge status-nominal'>Target</span>" : (n.is_root ? "<span class='badge status-nominal'>Root</span>" : ""));
           return "<tr>" +
-            '<td><span class="nav-pill" data-focus-id="' + escapeHtml(n.id) + '">' + escapeHtml(n.id) + '</span></td>' +
+            '<td><button type="button" class="nav-pill" data-focus-id="' + escapeHtml(n.id) + '">' + escapeHtml(n.id) + '</button></td>' +
             "<td>" + escapeHtml(n.label) + (roleBadge ? " " + roleBadge : "") + "</td>" +
             "<td>" + Number(n.depth || 0) + "</td>" +
             "</tr>";
@@ -1483,12 +1524,20 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
 
         const edgeRows = edges.map(e => {{
           const stroke = resolveRelationColor(e.type);
+          const rawCat = (e.style && typeof e.style.category === "string" && e.style.category.trim())
+            ? e.style.category.trim()
+            : (e.is_hierarchical ? "hierarchical" : "taxonomic");
+          const catLabel = rawCat.charAt(0).toUpperCase() + rawCat.slice(1);
           return "<tr>" +
             "<td><code>" + escapeHtml(e.source) + "</code> -&gt; <code>" + escapeHtml(e.target) + "</code></td>" +
             "<td><span style='color:" + stroke + "; font-weight:600;'>" + escapeHtml(e.type) + "</span></td>" +
-            "<td>" + (e.is_hierarchical ? "Partonomic" : "Taxonomic") + "</td>" +
+            "<td>" + escapeHtml(catLabel) + "</td>" +
             "</tr>";
         }}).join("");
+
+        const minDepthVal = Number(procSum.min_depth ?? 0);
+        const maxDepthVal = Number(procSum.max_depth ?? 0);
+        const maxDepthStr = maxDepthVal >= 0 ? "+" + maxDepthVal : String(maxDepthVal);
 
         container.innerHTML =
           "<div class='bento-split-grid'>" +
@@ -1507,10 +1556,10 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
             "<div class='bento-pane'>" +
               "<h3 class='bento-pane-title'>Graph Summary</h3>" +
               "<table class='data-table' style='margin-bottom:0.9rem;'><tbody>" +
-                "<tr><th>Nodes</th><td>" + Number(procSum.normalized_nodes || nodes.length) + "</td></tr>" +
-                "<tr><th>Edges</th><td>" + Number(procSum.deduplicated_edges || edges.length) + "</td></tr>" +
-                "<tr><th>Depth Range</th><td>" + Number(procSum.min_depth || 0) + " to +" + Number(procSum.max_depth || 0) + "</td></tr>" +
-                "<tr><th>Root Paths</th><td>" + Number(procSum.shortest_root_paths || (activeData.root_paths || []).length) + "</td></tr>" +
+                "<tr><th>Nodes</th><td>" + Number(procSum.normalized_nodes ?? nodes.length) + "</td></tr>" +
+                "<tr><th>Edges</th><td>" + Number(procSum.deduplicated_edges ?? edges.length) + "</td></tr>" +
+                "<tr><th>Depth Range</th><td>" + minDepthVal + " to " + maxDepthStr + "</td></tr>" +
+                "<tr><th>Root Paths</th><td>" + Number(procSum.shortest_root_paths ?? (activeData.root_paths || []).length) + "</td></tr>" +
                 "<tr><th>Resolved Xrefs</th><td>" + Number(procSum.resolved_xrefs || 0) + "</td></tr>" +
               "</tbody></table>" +
               "<div class='section-title'>Nodes</div>" +
@@ -1540,7 +1589,11 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         const padBottom = 22;
         const plotW = width - padLeft - padRight;
         const height = padTop + Math.max(1, entries.length) * rowH + padBottom;
-        const maxVal = Math.max(1, ...entries.map(e => Number(e.value || 0)));
+        const safeVal = v => {{
+          const n = Number(v);
+          return Number.isFinite(n) ? Math.max(0, n) : 0;
+        }};
+        const maxVal = Math.max(1, ...entries.map(e => safeVal(e.value)));
 
         const ticks = [0, 0.25, 0.5, 0.75, 1.0];
         const gridLines = ticks.map(t => {{
@@ -1554,12 +1607,13 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
 
         const bars = entries.map((item, idx) => {{
           const y = padTop + idx * rowH;
-          const barW = Math.max(3, Math.round((Number(item.value || 0) / maxVal) * plotW));
+          const val = safeVal(item.value);
+          const barW = Math.max(3, Math.round((val / maxVal) * plotW));
           const color = item.color || paletteCycle[idx % paletteCycle.length];
           return (
             '<text x="' + (padLeft - 10) + '" y="' + (y + 15) + '" text-anchor="end" fill="' + textMain + '" font-family="IBM Plex Mono, monospace" font-size="11">' + escapeHtml(item.label) + '</text>' +
             '<rect x="' + padLeft + '" y="' + (y + 4) + '" width="' + barW + '" height="14" rx="2" fill="' + color + '" />' +
-            '<text x="' + (padLeft + barW + 8) + '" y="' + (y + 15) + '" text-anchor="start" fill="' + textMuted + '" font-family="IBM Plex Mono, monospace" font-size="11">' + Number(item.value || 0).toLocaleString() + '</text>'
+            '<text x="' + (padLeft + barW + 8) + '" y="' + (y + 15) + '" text-anchor="start" fill="' + textMuted + '" font-family="IBM Plex Mono, monospace" font-size="11">' + val.toLocaleString() + '</text>'
           );
         }}).join("");
 
@@ -1787,6 +1841,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
       let zoom3d = 1.0;
       let autoRotate3d = true;
       let isDragging3d = false;
+      let dragMoved3d = false;
       let dragStartX = 0;
       let dragStartY = 0;
       let hoveredNode3d = null;
@@ -2152,6 +2207,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
 
       stage3d.addEventListener("mousedown", (e) => {{
         isDragging3d = true;
+        dragMoved3d = false;
         dragStartX = e.clientX;
         dragStartY = e.clientY;
         stage3d.style.cursor = "grabbing";
@@ -2162,6 +2218,13 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         stage3d.style.cursor = "grab";
       }});
 
+      stage3d.addEventListener("mouseleave", () => {{
+        hoveredNode3d = null;
+        if (!isDragging3d) stage3d.style.cursor = "grab";
+        const tooltip = document.getElementById("graph-tooltip");
+        if (tooltip) tooltip.style.display = "none";
+      }});
+
       stage3d.addEventListener("mousemove", (e) => {{
         const rect = stage3d.getBoundingClientRect();
         const mx = e.clientX - rect.left;
@@ -2170,6 +2233,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         if (isDragging3d) {{
           const dx = e.clientX - dragStartX;
           const dy = e.clientY - dragStartY;
+          if (Math.hypot(dx, dy) > 3) dragMoved3d = true;
           rotY += dx * 0.007;
           rotX = Math.max(-1.2, Math.min(1.2, rotX + dy * 0.007));
           dragStartX = e.clientX;
@@ -2204,6 +2268,10 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
       }});
 
       stage3d.addEventListener("click", () => {{
+        if (dragMoved3d) {{
+          dragMoved3d = false;
+          return;
+        }}
         if (hoveredNode3d) {{
           updateInspector(hoveredNode3d.id);
           highlightSelectedNodeInGraph(hoveredNode3d.id);
@@ -2220,6 +2288,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
       document.getElementById("btn-3d-rotate").addEventListener("click", function() {{
         autoRotate3d = !autoRotate3d;
         this.classList.toggle("active", autoRotate3d);
+        this.setAttribute("aria-pressed", autoRotate3d ? "true" : "false");
       }});
 
       document.getElementById("btn-3d-reset").addEventListener("click", function() {{
@@ -2242,8 +2311,12 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         const key = weight + "|" + px + "|" + text;
         let w = textWidthCache.get(key);
         if (w === undefined) {{
-          measureCtx.font = weight + " " + px + "px 'DM Sans', sans-serif";
-          w = measureCtx.measureText(text).width;
+          if (measureCtx && typeof measureCtx.measureText === "function") {{
+            measureCtx.font = weight + " " + px + "px 'DM Sans', sans-serif";
+            w = measureCtx.measureText(text).width;
+          }} else {{
+            w = String(text || "").length * px * 0.6;
+          }}
           if (textWidthCache.size > 5000) textWidthCache.clear();
           textWidthCache.set(key, w);
         }}
@@ -2485,6 +2558,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
 
       function renderDagView(preserveViewport = false) {{
         const svgEl = document.getElementById("dag-svg");
+        const hasVisibleBox = (svgEl.clientWidth || 0) > 0;
         const width = svgEl.clientWidth || 860;
         const height = svgEl.clientHeight || 560;
         computeLayeredPositions(preserveViewport);
@@ -2696,9 +2770,11 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
             scheduleLabels();
           }});
         dagSvg.call(zoom).on("dblclick.zoom", null);
-        const initial = (preserveViewport && dagZoomTransform)
+        const reuseTransform = preserveViewport && dagZoomTransform && (dagFittedToVisible || !hasVisibleBox);
+        const initial = reuseTransform
           ? dagZoomTransform
           : fitTransform(graphBounds(nodes), width, height, 70, 50, 1.4);
+        if (hasVisibleBox) dagFittedToVisible = true;
         currentK = initial.k;
         updateGeometry();
         dagSvg.call(zoom.transform, initial);
@@ -2752,6 +2828,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         svg.selectAll("*").remove();
         treeLabelRefresh = function() {{}};
         if (!treesData.length) return;
+        const hasVisibleBox = (svgEl.clientWidth || 0) > 0;
         const width = svgEl.clientWidth || 860;
         const height = svgEl.clientHeight || 560;
 
@@ -2920,9 +2997,11 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         svg.call(zoom).on("dblclick.zoom", null);
 
         updateTree();
-        const initial = (preserveViewport && treeZoomTransform)
+        const reuseTransform = preserveViewport && treeZoomTransform && (treeFittedToVisible || !hasVisibleBox);
+        const initial = reuseTransform
           ? treeZoomTransform
           : fitTransform(graphBounds(visible.map(d => ({{ x: d.y, y: d.x }}))), width, height, 120, 40, 1.4);
+        if (hasVisibleBox) treeFittedToVisible = true;
         currentK = initial.k;
         updateGeometry();
         svg.call(zoom.transform, initial);
@@ -2984,15 +3063,26 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         return String(val).trim();
       }}
 
+      function extractHttpUrlTail(cleaned) {{
+        try {{
+          const parsed = new URL(cleaned);
+          const frag = parsed.hash ? parsed.hash.slice(1) : "";
+          if (frag) return frag;
+          const trimmedPath = parsed.pathname.replace(/[/]+$/, "");
+          return trimmedPath.slice(trimmedPath.lastIndexOf("/") + 1);
+        }} catch (_) {{
+          let tail = cleaned.split("#")[0].split("?")[0].replace(/[/]+$/, "");
+          return tail.slice(tail.lastIndexOf("/") + 1);
+        }}
+      }}
+
       function normalizeOboId(raw) {{
         const cleaned = String(raw || "").trim();
         if (!cleaned) return null;
         let prefix = "";
         let local = "";
         if (/^https?:\\/\\//i.test(cleaned)) {{
-          let tail = cleaned.split("?")[0].replace(/[/]+$/, "");
-          if (tail.includes("#")) tail = tail.slice(tail.lastIndexOf("#") + 1);
-          else tail = tail.slice(tail.lastIndexOf("/") + 1);
+          const tail = extractHttpUrlTail(cleaned);
           const us = tail.indexOf("_");
           if (us <= 0) return null;
           prefix = tail.slice(0, us);
@@ -3040,9 +3130,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         if (/^https?:\\/\\//i.test(text)) {{
           const norm = normalizeOboId(text);
           if (norm) return norm;
-          let tail = text.split("?")[0].replace(/[/]+$/, "");
-          if (tail.includes("#")) tail = tail.slice(tail.lastIndexOf("#") + 1);
-          else tail = tail.slice(tail.lastIndexOf("/") + 1);
+          const tail = extractHttpUrlTail(text);
           return tail || null;
         }}
         return normalizeOboId(text) || text;
@@ -3059,13 +3147,14 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           const local = sf.slice(us + 1).trim();
           if (/^[A-Za-z][A-Za-z0-9]*$/.test(prefix) && local) return prefix.toUpperCase() + ":" + local;
         }}
-        const iri = item.iri || item.id;
+        const iri = (typeof item.iri === "string" && item.iri.trim()) ? item.iri : item.id;
         return (typeof iri === "string" && iri.trim()) ? iriToOboId(iri) : null;
       }}
 
       function normalizeRelationType(raw) {{
-        if (!raw) return "hierarchical";
+        if (raw == null || typeof raw === "object" || typeof raw === "boolean") return "hierarchical";
         const cleaned = String(raw).trim();
+        if (!cleaned) return "hierarchical";
         const lower = cleaned.toLowerCase().split(" ").join("_");
         if (["subclassof", "is_a", "is-a", "rdfs:subclassof"].includes(lower) || cleaned.endsWith("#subClassOf")) return "subClassOf";
         if (lower.includes("bfo_0000050") || lower === "part_of") return "part_of";
@@ -3194,8 +3283,8 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           nodesById.set(nid, {{
             id: nid,
             iri: iri,
-            label: raw.label || (prev && prev.label) || nid,
-            ontology: raw.ontology_prefix || (prev && prev.ontology) || (nid.includes(":") ? nid.split(":")[0].toUpperCase() : ""),
+            label: cleanScalarText(raw.label) || (prev && prev.label) || nid,
+            ontology: cleanScalarText(raw.ontology_prefix) || (prev && prev.ontology) || (nid.includes(":") ? nid.split(":")[0].toUpperCase() : ""),
             definition: extractDefinition(raw) || (prev && prev.definition) || "",
             is_target: Boolean(isTarget || (prev && prev.is_target)),
             is_root: Boolean(raw.is_root || (prev && prev.is_root)),
@@ -3236,6 +3325,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           if (!src || !tgt || src === tgt || !nodesById.has(src) || !nodesById.has(tgt)) return;
           const type = normalizeRelationType(rawType);
           if (type === "hierarchical" && edgePairs.has(src + "|" + tgt)) return;
+          if (type !== "hierarchical") edgesByKey.delete(src + "|" + tgt + "|hierarchical");
           const key = src + "|" + tgt + "|" + type;
           if (edgesByKey.has(key)) return;
           edgePairs.add(src + "|" + tgt);
@@ -3532,21 +3622,33 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         }};
       }}
 
+      function isValidProcessedPayload(obj) {{
+        return Boolean(
+          obj &&
+          typeof obj === "object" &&
+          !Array.isArray(obj) &&
+          obj.target_term &&
+          typeof obj.target_term === "object" &&
+          !Array.isArray(obj.target_term) &&
+          Array.isArray(obj.nodes)
+        );
+      }}
+
       function processUploadedJson(parsed, fileName) {{
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {{
           throw new Error("Expected a JSON object.");
         }}
         // Processed hierarchy_graph.json / pipeline payload: use as-is, with only
         // the metadata contained in the file itself.
-        if (parsed.target_term && Array.isArray(parsed.nodes) && Array.isArray(parsed.edges)) {{
+        if (isValidProcessedPayload(parsed) && Array.isArray(parsed.edges)) {{
           const copy = {{ ...parsed }};
           delete copy.examples;
           delete copy.presets;
           delete copy.__key;
           copy.source = "upload";
           copy.source_file = fileName || "";
-          copy.ontology_profile = parsed.ontology_profile || null;
-          copy.repository_stats = parsed.repository_stats || null;
+          copy.ontology_profile = (parsed.ontology_profile && typeof parsed.ontology_profile === "object") ? parsed.ontology_profile : null;
+          copy.repository_stats = (parsed.repository_stats && typeof parsed.repository_stats === "object") ? parsed.repository_stats : null;
           return copy;
         }}
         // Raw OLS4 term.json
@@ -3558,6 +3660,18 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
 
       function showUploadError(message) {{
         setBadge("upload-error", message ? "Upload failed: " + message : "", "status-critical");
+      }}
+
+      // Keyboard activation for the Load JSON label button
+      const loadJsonBtn = document.getElementById("btn-load-json");
+      if (loadJsonBtn) {{
+        loadJsonBtn.addEventListener("keydown", function(e) {{
+          if (e.key === "Enter" || e.key === " ") {{
+            e.preventDefault();
+            const inp = document.getElementById("file-input-json");
+            if (inp) inp.click();
+          }}
+        }});
       }}
 
       // Client-side JSON Loader (processed hierarchy_graph.json or raw OLS4 term.json)
@@ -3600,6 +3714,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
       document.getElementById("btn-trace-root").addEventListener("click", function() {{
         highlightRootPath = !highlightRootPath;
         this.classList.toggle("active", highlightRootPath);
+        this.setAttribute("aria-pressed", highlightRootPath ? "true" : "false");
         highlightSelectedNodeInGraph(selectedNodeId);
       }});
 
@@ -3608,6 +3723,8 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         resetCamera3D();
         dagZoomTransform = null;
         treeZoomTransform = null;
+        dagFittedToVisible = false;
+        treeFittedToVisible = false;
         collapsedTreeIds.clear();
         treeStateInitialized = false;
         renderDagView(false);
@@ -3620,7 +3737,9 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
         btn.addEventListener("click", function() {{
           activeTab = tabKey;
           ["3d", "dag", "tree", "pipeline", "metrics"].forEach(k => {{
-            document.getElementById("tab-btn-" + k).classList.toggle("active", k === tabKey);
+            const tabBtn = document.getElementById("tab-btn-" + k);
+            tabBtn.classList.toggle("active", k === tabKey);
+            tabBtn.setAttribute("aria-selected", k === tabKey ? "true" : "false");
             document.getElementById("panel-" + k).classList.toggle("active", k === tabKey);
           }});
           const title = COMPONENT_HEADERS[tabKey];
@@ -3665,7 +3784,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
           es.addEventListener("message", (evt) => {{
             try {{
               const incoming = JSON.parse(evt.data);
-              if (incoming && incoming.target_term && Array.isArray(incoming.nodes)) {{
+              if (isValidProcessedPayload(incoming)) {{
                 registerDataset(incoming);
                 loadActivePayload(incoming, {{ preserveViewport: true }});
               }}
@@ -3679,7 +3798,7 @@ def render_dashboard_html(dashboard_data: dict[str, Any]) -> str:
 
       window.__OLS_DASHBOARD_API__ = {{
         pushIncrementalUpdate: function(payload) {{
-          if (payload && payload.target_term && Array.isArray(payload.nodes)) {{
+          if (isValidProcessedPayload(payload)) {{
             registerDataset(payload);
             loadActivePayload(payload, {{ preserveViewport: true }});
           }}
@@ -3737,11 +3856,7 @@ def generate_dashboard(
       title=title,
   )
   html_doc = render_dashboard_html(dashboard_data)
-
-  target = Path(output_path)
-  target.parent.mkdir(parents=True, exist_ok=True)
-  target.write_text(html_doc, encoding="utf-8")
-  return target
+  return ols_utils.write_text_atomic(html_doc, output_path)
 
 
 def build_parser() -> argparse.ArgumentParser:

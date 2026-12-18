@@ -56,13 +56,14 @@ def get_term(
   Returns:
     Dictionary containing term details and a `relations` block.
   """
+  if roots and preferred_roots:
+    raise ValueError("Specify either --roots or --preferred_roots, not both.")
   if roots or preferred_roots:
     if ontology is None and not obo_id:
       raise ValueError("--ontology is required when --roots or --preferred_roots is set.")
     onto_slug = ols_utils.resolve_ontology(obo_id, ontology)
     sub_endpoint = "preferredRoots" if preferred_roots else "roots"
-    url = f"{ols_utils.BASE_URL}/ontologies/{onto_slug}/terms/{sub_endpoint}"
-    return ols_utils.make_request(url)
+    return ols_utils.make_request(f"ontologies/{onto_slug}/terms/{sub_endpoint}")
 
   term_data, onto_slug, requested_rels = ols_utils.fetch_entity(
       endpoint="terms",
@@ -108,7 +109,10 @@ def fetch_ancestor_lineage(
   seen: set[str] = set()
   ancestors: list[tuple[str, Any]] = []
   for key in ("ancestors", "hierarchicalAncestors"):
-    for anc in relations.get(key) or []:
+    raw_ancs = relations.get(key)
+    if not isinstance(raw_ancs, list):
+      continue
+    for anc in raw_ancs:
       if not isinstance(anc, dict):
         continue
       anc_iri = str(anc.get("iri") or "").strip()
@@ -119,13 +123,13 @@ def fetch_ancestor_lineage(
 
   lineage: list[dict[str, Any]] = []
   for anc_iri, anc_obo_id in ancestors:
-    anc_url = (
-        f"{ols_utils.BASE_URL}/ontologies/{onto_slug}/terms/"
+    anc_path = (
+        f"ontologies/{onto_slug}/terms/"
         f"{ols_utils.double_encode_iri(anc_iri)}"
     )
     record: dict[str, Any] = {"iri": anc_iri, "obo_id": anc_obo_id}
     for rel in ("parents", "hierarchicalParents"):
-      rel_response = ols_utils.make_request(f"{anc_url}/{rel}")
+      rel_response = ols_utils.make_request(f"{anc_path}/{rel}")
       record[rel] = ols_utils.extract_embedded_list(rel_response, "terms")
     lineage.append(record)
   return lineage
@@ -138,12 +142,25 @@ def format_term_summary(term_data: dict[str, Any]) -> str:
       str(term_data.get("iri", ""))
   )
   ontology = term_data.get("ontology_name", "unknown")
-  descriptions = term_data.get("description") or []
-  definition = descriptions[0] if descriptions else "No definition available."
-  rels = term_data.get("relations") or {}
-  parents = rels.get("parents") or rels.get("hierarchicalParents") or []
-  children = rels.get("children") or rels.get("hierarchicalChildren") or []
-  ancestors = rels.get("ancestors") or rels.get("hierarchicalAncestors") or []
+  raw_desc = term_data.get("description")
+  if isinstance(raw_desc, str) and raw_desc.strip():
+    definition = raw_desc.strip()
+  elif isinstance(raw_desc, list):
+    definition = next(
+        (str(d).strip() for d in raw_desc if d is not None and not isinstance(d, (dict, list, bool)) and str(d).strip()),
+        "No definition available.",
+    )
+  else:
+    definition = "No definition available."
+  raw_rels = term_data.get("relations")
+  rels = raw_rels if isinstance(raw_rels, dict) else {}
+
+  def _rel_count(*keys: str) -> int:
+    for k in keys:
+      val = rels.get(k)
+      if isinstance(val, list) and val:
+        return len(val)
+    return 0
 
   lines = [
       f"Term: {label} ({obo_id})",
@@ -151,9 +168,9 @@ def format_term_summary(term_data: dict[str, Any]) -> str:
       f"Obsolete: {bool(term_data.get('is_obsolete', False))}",
       f"Definition: {definition}",
       (
-          f"Relations: {len(parents)} direct parent(s), "
-          f"{len(children)} direct child(ren), "
-          f"{len(ancestors)} ancestor(s)"
+          f"Relations: {_rel_count('parents', 'hierarchicalParents')} direct parent(s), "
+          f"{_rel_count('children', 'hierarchicalChildren')} direct child(ren), "
+          f"{_rel_count('ancestors', 'hierarchicalAncestors')} ancestor(s)"
       ),
       f"Citation: {ols_utils.PRIMARY_CITATION}",
       f"Disclaimer: {ols_utils.SCIENTIFIC_DISCLAIMER}",

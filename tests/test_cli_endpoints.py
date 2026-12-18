@@ -20,6 +20,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
@@ -32,6 +33,7 @@ import get_ontology  # pylint: disable=wrong-import-position
 import get_property  # pylint: disable=wrong-import-position
 import get_stats  # pylint: disable=wrong-import-position
 import get_term  # pylint: disable=wrong-import-position
+import ols_utils  # pylint: disable=wrong-import-position
 import search_ols  # pylint: disable=wrong-import-position
 import suggest_ols  # pylint: disable=wrong-import-position
 import visualize_hierarchy  # pylint: disable=wrong-import-position
@@ -256,16 +258,60 @@ class TestCliEndpoints(unittest.TestCase):
     with self.assertRaises(ValueError):
       get_ontology.get_ontology(ontology="go", list_all=True)
 
-    # Empty comma-only parent filter fails closed
+    # Empty comma-only parent filter and invalid programmatic entity_type fail closed
     with self.assertRaises(ValueError):
       search_ols.search_ols(query="diabetes", children_of=", ,")
+    with self.assertRaises(ValueError):
+      search_ols.search_ols(query="diabetes", entity_type="bogus")
+    with self.assertRaises(ValueError):
+      search_ols.search_ols(query="diabetes", entity_type="   ")
+    with self.assertRaises(ValueError):
+      get_term.get_term(ontology="go", roots=True, preferred_roots=True)
+    with self.assertRaises(ValueError):
+      get_ontology.get_ontology(list_all=True, page=True)  # type: ignore[arg-type]
 
     self.assertEqual(self.api.requested_urls, [])
+
+    # Trailing slash on BASE_URL never produces double slashes in request URLs
+    with mock.patch.object(ols_utils, "BASE_URL", "https://www.ebi.ac.uk/ols4/api/"):
+      get_stats.get_stats()
+    self.assertEqual(
+        self.api.requested_urls[-1], "https://www.ebi.ac.uk/ols4/api/v2/stats"
+    )
 
     # Duplicate relations are deduplicated so only 1 relation request is made
     get_term.get_term(obo_id="GO:0005634", relations="parents,parents,parents")
     parent_calls = [u for u in self.api.requested_urls if u.endswith("/parents")]
     self.assertEqual(len(parent_calls), 1)
+
+  def test_non_object_and_null_nested_api_responses_handled_safely(self) -> None:
+    with mock.patch.object(ols_utils, "_http_get", return_value=["not", "an", "object"]):
+      with self.assertRaises(RuntimeError):
+        get_term.get_term(obo_id="GO:0005634")
+      with self.assertRaises(RuntimeError):
+        get_ontology.get_ontology(ontology="go")
+      with self.assertRaises(RuntimeError):
+        get_stats.get_stats()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      with mock.patch.object(ols_utils, "_http_get", return_value={"response": None}):
+        self.assertEqual(
+            search_ols.main(["--query", "diabetes", "-o", str(Path(tmpdir) / "s.json")]),
+            0,
+        )
+        self.assertEqual(
+            suggest_ols.main(["--query", "diab", "-o", str(Path(tmpdir) / "g.json")]),
+            0,
+        )
+
+    summary = get_term.format_term_summary({
+        "obo_id": "GO:0005634",
+        "label": "nucleus",
+        "description": "A membrane-bounded organelle.",
+        "relations": "not-a-dict",
+    })
+    self.assertIn("Definition: A membrane-bounded organelle.", summary)
+    self.assertEqual(get_term.fetch_ancestor_lineage({"ancestors": "bad"}, "go"), [])
 
   def test_unknown_term_fails_instead_of_substituting(self) -> None:
     with tempfile.TemporaryDirectory() as tmpdir:

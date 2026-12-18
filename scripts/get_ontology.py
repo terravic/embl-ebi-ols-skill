@@ -46,14 +46,14 @@ def get_ontology(
   """
   if list_all and ontology is not None:
     raise ValueError("Specify either --ontology <slug> or --list, not both.")
-  if page < 0:
+  if isinstance(page, bool) or not isinstance(page, int) or page < 0:
     raise ValueError("--page must be >= 0.")
-  if size < 1:
+  if isinstance(size, bool) or not isinstance(size, int) or size < 1:
     raise ValueError("--size must be >= 1.")
 
   if list_all:
     return ols_utils.make_request(
-        f"{ols_utils.BASE_URL}/ontologies",
+        "ontologies",
         params={"page": page, "size": size},
     )
 
@@ -61,14 +61,15 @@ def get_ontology(
     raise ValueError("Specify either --ontology <slug> or --list.")
 
   slug = ols_utils.validate_ontology_slug(ontology)
-  onto_data = ols_utils.make_request(
-      f"{ols_utils.BASE_URL}/ontologies/{slug}",
-  )
+  onto_data = ols_utils.make_request(f"ontologies/{slug}")
+  if not isinstance(onto_data, dict):
+    raise RuntimeError(
+        f"Unexpected non-object JSON response for ontology '{slug}': "
+        f"got {type(onto_data).__name__}."
+    )
 
   if include_roots and "roots" not in onto_data:
-    roots_resp = ols_utils.make_request(
-        f"{ols_utils.BASE_URL}/ontologies/{slug}/terms/roots",
-    )
+    roots_resp = ols_utils.make_request(f"ontologies/{slug}/terms/roots")
     onto_data["roots"] = ols_utils.extract_embedded_list(roots_resp, "terms")
 
   return onto_data
