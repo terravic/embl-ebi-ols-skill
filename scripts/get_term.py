@@ -138,20 +138,12 @@ def fetch_ancestor_lineage(
 def format_term_summary(term_data: dict[str, Any]) -> str:
   """Formats a concise human-readable summary of a term payload."""
   label = term_data.get("label", "Unknown")
-  obo_id = term_data.get("obo_id") or ols_utils.iri_to_obo_id(
-      str(term_data.get("iri", ""))
-  )
+  obo_id = ols_utils.canonical_node_id(term_data) or ""
   ontology = term_data.get("ontology_name", "unknown")
-  raw_desc = term_data.get("description")
-  if isinstance(raw_desc, str) and raw_desc.strip():
-    definition = raw_desc.strip()
-  elif isinstance(raw_desc, list):
-    definition = next(
-        (str(d).strip() for d in raw_desc if d is not None and not isinstance(d, (dict, list, bool)) and str(d).strip()),
-        "No definition available.",
-    )
-  else:
-    definition = "No definition available."
+  definition = (
+      ols_utils.first_scalar_text(term_data.get("description"))
+      or "No definition available."
+  )
   raw_rels = term_data.get("relations")
   rels = raw_rels if isinstance(raw_rels, dict) else {}
 

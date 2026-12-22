@@ -482,5 +482,133 @@ class TestOlsUtilsUnit(unittest.TestCase):
     self.assertEqual(result, {"numberOfOntologies": 1})
     self.assertEqual(calls, [f"{ols_utils.BASE_URL}/v2/stats?a=true"])
 
+  def test_polite_http_non_retriable_http_error_fails_without_retry(self) -> None:
+    err = urllib.error.HTTPError(
+        "https://www.ebi.ac.uk/ols4/api/v2/stats",
+        404,
+        "Not Found",
+        email.message.Message(),
+        io.BytesIO(b""),
+    )
+    fake_polite = mock.Mock()
+    fake_polite.get_json.side_effect = err
+    with mock.patch.object(ols_utils, "HAS_POLITE_HTTP", True), \
+         mock.patch.object(ols_utils, "polite_http", fake_polite), \
+         mock.patch.object(ols_utils, "RATE_LIMIT_DELAY", 0.0), \
+         mock.patch.object(ols_utils, "MAX_RETRIES", 3), \
+         mock.patch.object(ols_utils.time, "sleep") as sleep_mock:
+      with self.assertRaises(RuntimeError) as ctx:
+        ols_utils.make_request("v2/stats")
+    self.assertIn("HTTP error 404", str(ctx.exception))
+    self.assertEqual(fake_polite.get_json.call_count, 1)
+    sleep_mock.assert_not_called()
+
+  def test_build_request_url_merges_existing_query_and_preserves_fragment(self) -> None:
+    base = "https://www.ebi.ac.uk/ols4/api"
+    self.assertEqual(
+        ols_utils._build_request_url(
+            "search?ontology=go&empty=#results",
+            {"q": "nucleus", "exact": True, "local": False, "skip": None},
+            base,
+        ),
+        "https://www.ebi.ac.uk/ols4/api/search?ontology=go&empty=&q=nucleus&exact=true&local=false#results",
+    )
+    self.assertEqual(
+        ols_utils._build_request_url(
+            "https://example.org/ols4/api/search?lang=en#top",
+            {"rows": 10},
+            base,
+        ),
+        "https://example.org/ols4/api/search?lang=en&rows=10#top",
+    )
+    self.assertEqual(
+        ols_utils._build_request_url(
+            "search?ontology=go#frag",
+            {"skip": None},
+            base,
+        ),
+        "https://www.ebi.ac.uk/ols4/api/search?ontology=go#frag",
+    )
+
+  def test_extract_response_docs_edge_cases(self) -> None:
+    docs, total = ols_utils.extract_response_docs({
+        "response": {
+            "docs": [{"obo_id": "GO:0005634"}, "bad", None, 42, ["nested"]],
+            "numFound": 12,
+        }
+    })
+    self.assertEqual(docs, [{"obo_id": "GO:0005634"}])
+    self.assertEqual(total, 12)
+
+    for bad_num_found in (True, False, -1, "10", 3.5, None):
+      docs, total = ols_utils.extract_response_docs({
+          "response": {
+              "docs": [{"id": 1}, {"id": 2}, "ignored"],
+              "numFound": bad_num_found,
+          }
+      })
+      self.assertEqual(len(docs), 2)
+      self.assertEqual(
+          total, 2, msg=f"numFound={bad_num_found!r} should fall back to len(docs)"
+      )
+
+    self.assertEqual(ols_utils.extract_response_docs({"response": {"docs": "bad", "numFound": 5}}), ([], 5))
+    self.assertEqual(ols_utils.extract_response_docs({"response": None}), ([], 0))
+    self.assertEqual(ols_utils.extract_response_docs(["not", "a", "dict"]), ([], 0))
+
+  def test_text_and_canonical_node_id_helpers(self) -> None:
+    self.assertEqual(ols_utils.clean_scalar_text("  nucleus  "), "nucleus")
+    self.assertEqual(ols_utils.clean_scalar_text(42), "42")
+    for non_scalar in (None, True, False, {}, [], "   "):
+      self.assertEqual(ols_utils.clean_scalar_text(non_scalar), "")
+
+    self.assertEqual(
+        ols_utils.clean_text_list([None, True, "  ", {"a": 1}, ["x"], "alpha", 7]),
+        ["alpha", "7"],
+    )
+    self.assertEqual(ols_utils.clean_text_list(" solo "), ["solo"])
+    self.assertEqual(ols_utils.clean_text_list(False), [])
+
+    self.assertEqual(
+        ols_utils.first_scalar_text([None, False, "   ", {}, "  first  ", "second"]),
+        "first",
+    )
+    self.assertEqual(ols_utils.first_scalar_text([None, True, []]), "")
+    self.assertEqual(ols_utils.first_scalar_text(99), "99")
+
+    self.assertEqual(
+        ols_utils.canonical_node_id("http://purl.obolibrary.org/obo/GO_0005634"),
+        "GO:0005634",
+    )
+    self.assertIsNone(ols_utils.canonical_node_id("   "))
+    self.assertIsNone(ols_utils.canonical_node_id(123))  # type: ignore[arg-type]
+    self.assertEqual(
+        ols_utils.canonical_node_id({"obo_id": "  GO:0005634  ", "short_form": "X_1"}),
+        "GO:0005634",
+    )
+    self.assertEqual(
+        ols_utils.canonical_node_id({"short_form": "doid_9351"}),
+        "DOID:9351",
+    )
+    self.assertEqual(
+        ols_utils.canonical_node_id({
+            "short_form": "123_invalid",
+            "iri": "http://purl.obolibrary.org/obo/GO_0006915",
+        }),
+        "GO:0006915",
+    )
+    self.assertEqual(
+        ols_utils.canonical_node_id({
+            "obo_id": ["not-str"],
+            "short_form": "GO_   ",
+            "iri": "   ",
+            "id": "http://example.org/terms#custom_node",
+        }),
+        "CUSTOM:node",
+    )
+    self.assertIsNone(
+        ols_utils.canonical_node_id({"obo_id": "", "short_form": "bad", "iri": None})
+    )
+
 if __name__ == "__main__":
   unittest.main()

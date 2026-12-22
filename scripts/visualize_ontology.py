@@ -41,21 +41,6 @@ def _parse_count(val: Any) -> int | None:
   return None
 
 
-def _first_text(val: Any) -> str:
-  """Extracts the first non-empty scalar string from a string or list."""
-  if isinstance(val, str):
-    return val.strip()
-  if not isinstance(val, list):
-    return ""
-  for item in val:
-    if item is None or isinstance(item, (dict, list, bool)):
-      continue
-    text = str(item).strip()
-    if text:
-      return text
-  return ""
-
-
 def _extract_license(config: dict[str, Any]) -> dict[str, str]:
   """Normalizes license metadata from ontology `config.license` or annotations."""
   license_info = config.get("license")
@@ -68,7 +53,7 @@ def _extract_license(config: dict[str, Any]) -> dict[str, str]:
   lic_urls = annotations.get("license") if isinstance(annotations, dict) else None
   return {
       "label": "",
-      "url": _first_text(lic_urls),
+      "url": ols_utils.first_scalar_text(lic_urls),
   }
 
 
@@ -102,19 +87,14 @@ def profile_ontology(ontology_data: dict[str, Any] | None) -> dict[str, Any] | N
     for r in raw_roots:
       if not isinstance(r, dict):
         continue
-      obo_raw = r.get("obo_id")
-      rid = (
-          obo_raw.strip()
-          if isinstance(obo_raw, str) and obo_raw.strip()
-          else ols_utils.iri_to_obo_id(str(r.get("iri") or ""))
-      )
+      rid = ols_utils.canonical_node_id(r)
       if not rid:
         continue
       roots_norm.append({
           "id": rid,
           "iri": str(r.get("iri") or ""),
           "label": str(r.get("label") or rid),
-          "description": _first_text(r.get("description")),
+          "description": ols_utils.first_scalar_text(r.get("description")),
       })
 
   num_terms = _parse_count(ontology_data.get("numberOfTerms"))

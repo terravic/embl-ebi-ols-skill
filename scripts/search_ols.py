@@ -199,10 +199,7 @@ def main(argv: list[str] | None = None) -> int:
         start=args.start,
     )
     out_path = ols_utils.write_json_output(result, args.output)
-    resp_obj = result.get("response") if isinstance(result, dict) else None
-    raw_docs = resp_obj.get("docs") if isinstance(resp_obj, dict) else None
-    docs = raw_docs if isinstance(raw_docs, list) else []
-    num_found = resp_obj.get("numFound", len(docs)) if isinstance(resp_obj, dict) else len(docs)
+    docs, num_found = ols_utils.extract_response_docs(result)
     print(
         f"Search completed for query='{args.query}': {num_found} total match(es), "
         f"{len(docs)} returned. Saved to {out_path}."

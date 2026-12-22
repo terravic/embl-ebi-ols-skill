@@ -101,9 +101,7 @@ def main(argv: list[str] | None = None) -> int:
         start=args.start,
     )
     out_path = ols_utils.write_json_output(result, args.output)
-    resp_obj = result.get("response") if isinstance(result, dict) else None
-    raw_docs = resp_obj.get("docs") if isinstance(resp_obj, dict) else None
-    docs = raw_docs if isinstance(raw_docs, list) else []
+    docs, _ = ols_utils.extract_response_docs(result)
     print(
         f"Autocomplete completed for prefix='{args.query}': "
         f"{len(docs)} suggestion(s) saved to {out_path}."

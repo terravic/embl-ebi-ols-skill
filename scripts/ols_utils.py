@@ -52,6 +52,13 @@ if not LOGGER.handlers:
 _DEFAULT_BASE_URL = "https://www.ebi.ac.uk/ols4/api"
 MAX_RETRY_AFTER_SECONDS: float = 60.0
 _TRANSIENT_HTTP_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+_RETRIABLE_REQUEST_ERRORS = (
+    urllib.error.URLError,
+    http.client.HTTPException,
+    OSError,
+    json.JSONDecodeError,
+    UnicodeDecodeError,
+)
 _ONTOLOGY_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _OBO_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 _OBO_LOCAL_RE = re.compile(r"[A-Za-z0-9._-]+")
@@ -465,6 +472,61 @@ def iri_to_obo_id(iri_or_id: str) -> str:
     return text
 
 
+def clean_scalar_text(val: Any) -> str:
+  """Returns stripped string for non-null scalar values, or empty string."""
+  if val is None or isinstance(val, (dict, list, bool)):
+    return ""
+  return str(val).strip()
+
+
+def clean_text_list(val: Any) -> list[str]:
+  """Normalizes a scalar or list of scalars into a list of non-empty stripped strings."""
+  if isinstance(val, list):
+    return [text for item in val if (text := clean_scalar_text(item))]
+  text = clean_scalar_text(val)
+  return [text] if text else []
+
+
+def first_scalar_text(val: Any) -> str:
+  """Returns the first non-empty stripped scalar string from a scalar or list."""
+  if isinstance(val, list):
+    for item in val:
+      text = clean_scalar_text(item)
+      if text:
+        return text
+    return ""
+  return clean_scalar_text(val)
+
+
+def canonical_node_id(item: dict[str, Any] | str) -> str | None:
+  """Extracts a canonical OBO ID (or IRI) from a term object or string.
+
+  Returns None when the item carries no usable identifier, so callers can skip
+  it instead of inventing a placeholder ID.
+  """
+  if isinstance(item, str):
+    return (iri_to_obo_id(item) or item.strip()) or None
+  if not isinstance(item, dict):
+    return None
+  obo_id = item.get("obo_id")
+  if obo_id and isinstance(obo_id, str) and obo_id.strip():
+    return obo_id.strip()
+  short_form = item.get("short_form")
+  if short_form and isinstance(short_form, str) and "_" in short_form:
+    prefix, local = short_form.split("_", 1)
+    if _OBO_PREFIX_RE.fullmatch(prefix) and local.strip():
+      return f"{prefix.upper()}:{local.strip()}"
+  raw_iri = item.get("iri")
+  iri = (
+      raw_iri
+      if isinstance(raw_iri, str) and raw_iri.strip()
+      else item.get("id")
+  )
+  if iri and isinstance(iri, str) and iri.strip():
+    return iri_to_obo_id(iri) or iri.strip()
+  return None
+
+
 def double_encode_iri(iri: str) -> str:
   """URL-encodes an IRI twice for safe passage through OLS4 Spring Boot routing.
 
@@ -647,14 +709,7 @@ def _http_get(request_url: str, headers: dict[str, str]) -> Any:
       return polite_http.get_json(  # type: ignore[no-any-return]
           safe_url, headers=headers, timeout=timeout
       )
-    except (
-        urllib.error.HTTPError,
-        urllib.error.URLError,
-        http.client.HTTPException,
-        OSError,
-        json.JSONDecodeError,
-        UnicodeDecodeError,
-    ):
+    except (urllib.error.HTTPError, *_RETRIABLE_REQUEST_ERRORS):
       raise
     except Exception as exc:  # pylint: disable=broad-except
       raise urllib.error.URLError(f"polite_http request failed: {exc}") from exc
@@ -687,9 +742,13 @@ def _build_request_url(
   }
   if not clean_params:
     return full_url
-  query_string = urllib.parse.urlencode(clean_params)
-  separator = "&" if "?" in full_url else "?"
-  return f"{full_url}{separator}{query_string}"
+  parts = urllib.parse.urlsplit(full_url)
+  merged_query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+  merged_query.extend(clean_params.items())
+  query_string = urllib.parse.urlencode(merged_query)
+  return urllib.parse.urlunsplit(
+      (parts.scheme, parts.netloc, parts.path, query_string, parts.fragment)
+  )
 
 
 def make_request(
@@ -746,13 +805,7 @@ def make_request(
       raise RuntimeError(
           f"OLS4 API HTTP error {status} for URL '{request_url}': {reason}"
       ) from exc
-    except (
-        urllib.error.URLError,
-        http.client.HTTPException,
-        OSError,
-        json.JSONDecodeError,
-        UnicodeDecodeError,
-    ) as exc:
+    except _RETRIABLE_REQUEST_ERRORS as exc:
       if attempt < max_retries:
         delay = float(2 ** (attempt - 1))
         LOGGER.warning(
@@ -829,6 +882,29 @@ def extract_embedded_list(payload: dict[str, Any], key: str) -> list[dict[str, A
   if isinstance(payload.get(key), list):
     return list(payload[key])
   return []
+
+
+def extract_response_docs(payload: Any) -> tuple[list[dict[str, Any]], int]:
+  """Extracts dict-only `response.docs` and validated `numFound` from OLS4 Solr payloads."""
+  resp_obj = payload.get("response") if isinstance(payload, dict) else None
+  if not isinstance(resp_obj, dict):
+    return [], 0
+  raw_docs = resp_obj.get("docs")
+  docs = (
+      [doc for doc in raw_docs if isinstance(doc, dict)]
+      if isinstance(raw_docs, list)
+      else []
+  )
+  raw_num_found = resp_obj.get("numFound")
+  if (
+      isinstance(raw_num_found, int)
+      and not isinstance(raw_num_found, bool)
+      and raw_num_found >= 0
+  ):
+    num_found = raw_num_found
+  else:
+    num_found = len(docs)
+  return docs, num_found
 
 
 def write_text_atomic(text: str, output_path: str | Path) -> Path:

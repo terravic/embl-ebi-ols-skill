@@ -4,10 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="description" content="Interactive EMBL-EBI OLS4 Biomedical Ontology Hierarchy and Network Explorer" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'sha256-jnb645a9BrnpTY5nYILRWNFf62Sl51qc/AKGt3j/Ig0=' 'sha256-Y4TSMMTHEgcJg7s1mqiPL5gIQBbD77mHf65wKuZkLRc=' https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js; base-uri 'none'; form-action 'none'" />
   <title>EMBL-EBI OLS Hierarchy Explorer: nucleus (GO:0005634)</title>
-  <link rel="preconnect" href="https://fonts.bunny.net" />
-  <link href="https://fonts.bunny.net/css?family=dm-sans:400,500,600,700|ibm-plex-mono:400,500,600|instrument-serif:400,400i&display=swap" rel="stylesheet" />
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js" crossorigin="anonymous"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js" integrity="sha512-M7nHCiNUOwFt6Us3r8alutZLm9qMt4s9951uo8jqO4UwJ1hziseL6O3ndFyigx6+LREfZqnhHxYjKRJ8ZQ69DQ==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   <style>
     /* ==========================================================================
        Typography, theme tokens, and data visualization palette
@@ -717,7 +717,7 @@
 
   <!-- Interactive dashboard controller -->
   <script>
-    (function() {
+    (function(OLS_CONFIG) {
       const INITIAL_DATA = window.__OLS_DATA__ || {};
       const DATASETS = new Map();
 
@@ -758,9 +758,11 @@
         return key;
       }
 
+      delete INITIAL_DATA.__key;
       registerDataset(INITIAL_DATA);
       if (INITIAL_DATA.examples && typeof INITIAL_DATA.examples === "object") {
         Object.values(INITIAL_DATA.examples).forEach(ex => {
+          delete ex.__key;
           ex.source = "example";
           registerDataset(ex);
         });
@@ -797,26 +799,37 @@
 
       function safeHttpUrl(raw) {
         const s = String(raw || "").trim();
-        if (!s || /[\s\x00-\x1f\x7f]/.test(s)) return "";
+        if (!s || /[\s\x00-\x1f\x7f]/.test(s) || !/^https?:\/\//i.test(s)) return "";
         try {
           const parsed = new URL(s);
-          if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname) {
-            return s;
+          if ((parsed.protocol === "http:" || parsed.protocol === "https:") &&
+              parsed.hostname &&
+              !parsed.username && !parsed.password) {
+            return parsed.href;
           }
         } catch (_) {}
         return "";
       }
 
       const OTHER_RELATION_COLOR = "#78716C";
+      const RELATION_LIST_KEYS = OLS_CONFIG.relation_list_keys;
+      const RELATION_STYLES = OLS_CONFIG.edge_style_map;
+      const INVERSE_GRAPH_RELATIONS = new Set(OLS_CONFIG.inverse_graph_relations);
+      const EXTERNAL_DB_URL_TEMPLATES = OLS_CONFIG.external_db_url_templates;
+      const MAX_TREE_DEPTH = OLS_CONFIG.max_tree_depth;
+      const MAX_TREE_NODES = OLS_CONFIG.max_tree_nodes;
+      const RELATION_SUBSTRING_MATCHERS = OLS_CONFIG.relation_substring_matchers;
+
+      function getRelationStyle(relType) {
+        const norm = String(relType || "").trim();
+        return Object.prototype.hasOwnProperty.call(RELATION_STYLES, norm)
+          ? RELATION_STYLES[norm]
+          : null;
+      }
 
       function resolveRelationColor(relType) {
-        const norm = String(relType || "").trim();
-        if (norm === "subClassOf") return SEMANTIC_PALETTE.teal;
-        if (norm === "part_of" || norm === "hierarchical") return SEMANTIC_PALETTE.amber;
-        if (norm === "develops_from" || norm === "derives_from") return SEMANTIC_PALETTE.emerald;
-        if (norm === "occurs_in" || norm === "located_in") return SEMANTIC_PALETTE.indigo;
-        if (norm === "regulates") return SEMANTIC_PALETTE.rose;
-        return OTHER_RELATION_COLOR;
+        const st = getRelationStyle(relType);
+        return st ? st.color : OTHER_RELATION_COLOR;
       }
 
       function resolveNodeSemanticColor(node) {
@@ -1072,6 +1085,36 @@
         }
       }
 
+      function resolveInspectorField(node, key, fallback) {
+        const val = node[key];
+        if (Array.isArray(fallback)) {
+          if (Array.isArray(val) && val.length > 0) return val;
+          const targetVal = node.id === targetTerm.id ? targetTerm[key] : null;
+          return Array.isArray(targetVal) ? targetVal : fallback;
+        }
+        if (val) return val;
+        return (node.id === targetTerm.id && targetTerm[key]) ? targetTerm[key] : fallback;
+      }
+
+      function renderSafeExternalLink(rawUrl, labelText) {
+        const display = escapeHtml(labelText == null ? rawUrl : labelText);
+        const safeUrl = safeHttpUrl(rawUrl);
+        if (!safeUrl) return display;
+        return '<a href="' + escapeHtml(safeUrl) + '" target="_blank" rel="noopener noreferrer" style="color:var(--viz-teal);">' + display + '</a>';
+      }
+
+      function renderRelationPills(containerId, items) {
+        const el = document.getElementById(containerId);
+        if (items.length > 0) {
+          el.innerHTML = items.map(item =>
+            '<button type="button" class="nav-pill" data-focus-id="' + escapeHtml(item.id) + '">[' +
+            escapeHtml(item.relation || "subClassOf") + '] ' + escapeHtml(item.label) + ' (' + escapeHtml(item.id) + ')</button>'
+          ).join("");
+        } else {
+          el.innerHTML = '<span class="mono-val" style="font-size:0.74rem; color:var(--text-muted);">None</span>';
+        }
+      }
+
       function updateInspector(nodeId) {
         const node = nodeMap.get(nodeId) || targetTerm;
         if (!node) return;
@@ -1086,10 +1129,7 @@
         document.getElementById("insp-label").textContent = node.label || node.id || "";
         const iriEl = document.getElementById("insp-iri");
         if (node.iri) {
-          const safeNodeIri = safeHttpUrl(node.iri);
-          iriEl.innerHTML = safeNodeIri
-            ? '<a href="' + escapeHtml(safeNodeIri) + '" target="_blank" rel="noopener noreferrer" style="color:var(--viz-teal);">' + escapeHtml(node.iri) + '</a>'
-            : escapeHtml(node.iri);
+          iriEl.innerHTML = renderSafeExternalLink(node.iri);
         } else {
           iriEl.textContent = "";
         }
@@ -1097,30 +1137,18 @@
         document.getElementById("insp-definition").textContent =
           node.definition || "No definition recorded.";
 
-        const comments = node.comments || (node.id === targetTerm.id ? targetTerm.comments : []) || [];
-        const replacedBy = node.term_replaced_by || (node.id === targetTerm.id ? targetTerm.term_replaced_by : "") || "";
-        const considerList = (node.consider && node.consider.length ? node.consider : (node.id === targetTerm.id ? targetTerm.consider : [])) || [];
+        const comments = resolveInspectorField(node, "comments", []);
+        const replacedBy = resolveInspectorField(node, "term_replaced_by", "");
+        const considerList = resolveInspectorField(node, "consider", []);
         const commentsEl = document.getElementById("insp-comments");
         const commentParts = [];
         if (replacedBy) {
-          const safeRep = safeHttpUrl(replacedBy);
-          commentParts.push(
-            '<div><strong>Replaced by:</strong> ' +
-            (safeRep
-              ? '<a href="' + escapeHtml(safeRep) + '" target="_blank" rel="noopener noreferrer" style="color:var(--viz-teal);">' + escapeHtml(replacedBy) + '</a>'
-              : escapeHtml(replacedBy)) +
-            '</div>'
-          );
+          commentParts.push('<div><strong>Replaced by:</strong> ' + renderSafeExternalLink(replacedBy) + '</div>');
         }
         if (considerList.length > 0) {
           commentParts.push(
             '<div><strong>Consider:</strong> ' +
-            considerList.map(c => {
-              const safeC = safeHttpUrl(c);
-              return safeC
-                ? '<a href="' + escapeHtml(safeC) + '" target="_blank" rel="noopener noreferrer" style="color:var(--viz-teal);">' + escapeHtml(c) + '</a>'
-                : escapeHtml(c);
-            }).join(", ") +
+            considerList.map(c => renderSafeExternalLink(c)).join(", ") +
             '</div>'
           );
         }
@@ -1130,38 +1158,21 @@
         const rootPaths = Array.isArray(activeData.root_paths) ? activeData.root_paths : [];
         const rootPathEl = document.getElementById("insp-root-path");
         if (rootPaths.length > 0) {
-          rootPathEl.innerHTML = rootPaths.map(path => {
-            return path.map(pid => {
+          rootPathEl.innerHTML = rootPaths.map(path =>
+            path.map(pid => {
               const pn = nodeMap.get(pid);
               const plabel = pn ? pn.label : pid;
               return '<button type="button" class="nav-pill" data-focus-id="' + escapeHtml(pid) + '">' + escapeHtml(plabel) + ' (' + escapeHtml(pid) + ')</button>';
-            }).join(" -&gt; ");
-          }).join("<br/>");
+            }).join(" -&gt; ")
+          ).join("<br/>");
         } else {
           rootPathEl.textContent = "None";
         }
 
-        const parents = node.parents || [];
-        const parentsEl = document.getElementById("insp-parents");
-        if (parents.length > 0) {
-          parentsEl.innerHTML = parents.map(p => {
-            return '<button type="button" class="nav-pill" data-focus-id="' + escapeHtml(p.id) + '">[' + escapeHtml(p.relation || "subClassOf") + '] ' + escapeHtml(p.label) + ' (' + escapeHtml(p.id) + ')</button>';
-          }).join("");
-        } else {
-          parentsEl.innerHTML = '<span class="mono-val" style="font-size:0.74rem; color:var(--text-muted);">None</span>';
-        }
+        renderRelationPills("insp-parents", node.parents || []);
+        renderRelationPills("insp-children", node.children || []);
 
-        const children = node.children || [];
-        const childrenEl = document.getElementById("insp-children");
-        if (children.length > 0) {
-          childrenEl.innerHTML = children.map(c => {
-            return '<button type="button" class="nav-pill" data-focus-id="' + escapeHtml(c.id) + '">[' + escapeHtml(c.relation || "subClassOf") + '] ' + escapeHtml(c.label) + ' (' + escapeHtml(c.id) + ')</button>';
-          }).join("");
-        } else {
-          childrenEl.innerHTML = '<span class="mono-val" style="font-size:0.74rem; color:var(--text-muted);">None</span>';
-        }
-
-        const syns = (node.synonyms && node.synonyms.length ? node.synonyms : (node.id === targetTerm.id ? targetTerm.synonyms : [])) || [];
+        const syns = resolveInspectorField(node, "synonyms", []);
         const synsEl = document.getElementById("insp-synonyms");
         if (syns.length > 0) {
           const rowsHtml = syns.map(s => {
@@ -1174,16 +1185,13 @@
           synsEl.innerHTML = '<span class="mono-val" style="font-size:0.74rem; color:var(--text-muted);">None</span>';
         }
 
-        const xrefs = (node.xrefs && node.xrefs.length ? node.xrefs : (node.id === targetTerm.id ? targetTerm.xrefs : [])) || [];
+        const xrefs = resolveInspectorField(node, "xrefs", []);
         const xrefsEl = document.getElementById("insp-xrefs");
         if (xrefs.length > 0) {
           const xRows = xrefs.map(x => {
-            const ref = escapeHtml([x.database, x.id].filter(Boolean).join(":"));
+            const ref = [x.database, x.id].filter(Boolean).join(":");
             const desc = escapeHtml(x.description || "");
-            const safeXrefUrl = safeHttpUrl(x.url);
-            const link = safeXrefUrl
-              ? '<a href="' + escapeHtml(safeXrefUrl) + '" target="_blank" rel="noopener noreferrer" style="color:var(--viz-teal);">' + ref + '</a>'
-              : ref;
+            const link = renderSafeExternalLink(x.url, ref);
             return "<tr><td>" + link + "</td><td>" + desc + "</td></tr>";
           }).join("");
           xrefsEl.innerHTML = "<table class='data-table'><thead><tr><th>ID</th><th>Description</th></tr></thead><tbody>" + xRows + "</tbody></table>";
@@ -1382,8 +1390,11 @@
         const container = document.getElementById("metrics-content");
         const onto = activeData.ontology_profile || null;
         const stats = activeData.repository_stats || null;
-        const relCounts = {};
-        edges.forEach(e => { relCounts[e.type] = (relCounts[e.type] || 0) + 1; });
+        const relCounts = new Map();
+        edges.forEach(e => {
+          const rtype = String(e.type || "");
+          relCounts.set(rtype, (relCounts.get(rtype) || 0) + 1);
+        });
         const paletteCycle = [
           SEMANTIC_PALETTE.teal,
           SEMANTIC_PALETTE.amber,
@@ -1392,7 +1403,7 @@
           SEMANTIC_PALETTE.rose
         ];
 
-        const relEntries = Object.entries(relCounts).map(([rtype, count]) => ({
+        const relEntries = Array.from(relCounts.entries()).map(([rtype, count]) => ({
           label: rtype,
           value: count,
           color: resolveRelationColor(rtype)
@@ -1777,11 +1788,23 @@
         gl.drawArrays(gl.LINES, 0, positions.length / 2);
       }
 
+      function resolve3dNodeStrokeColor(isPathNode, isSelected, isLight) {
+        if (isPathNode) return SEMANTIC_PALETTE.amber;
+        if (isSelected) return isLight ? "#1C1917" : "#ECE8E2";
+        return isLight ? "#FFFFFF" : "#0D0E11";
+      }
+
+      let raf3dPending = false;
+
+      function schedule3DFrame() {
+        if (raf3dPending || activeTab !== "3d") return;
+        raf3dPending = true;
+        requestAnimationFrame(draw3DScene);
+      }
+
       function draw3DScene() {
-        if (activeTab !== "3d") {
-          requestAnimationFrame(draw3DScene);
-          return;
-        }
+        raf3dPending = false;
+        if (activeTab !== "3d") return;
         const rect = stage3d.getBoundingClientRect();
         const width = Math.max(300, rect.width || 840);
         const height = Math.max(300, rect.height || 560);
@@ -1863,9 +1886,7 @@
           const isSelected = n.id === selectedNodeId;
           const isPathNode = highlightRootPath && n.on_root_path;
           ctx3d.lineWidth = (isSelected || n.is_target || isPathNode) ? 2.5 : 1.25;
-          ctx3d.strokeStyle = isPathNode
-            ? SEMANTIC_PALETTE.amber
-            : (isSelected ? (isLight ? "#1C1917" : "#ECE8E2") : (isLight ? "#FFFFFF" : "#0D0E11"));
+          ctx3d.strokeStyle = resolve3dNodeStrokeColor(isPathNode, isSelected, isLight);
           ctx3d.stroke();
           ctx3d.restore();
         });
@@ -1911,7 +1932,7 @@
           });
         });
         ctx3d.restore();
-        requestAnimationFrame(draw3DScene);
+        schedule3DFrame();
       }
 
       stage3d.addEventListener("mousedown", (e) => {
@@ -2265,6 +2286,22 @@
           '</text>';
       }
 
+      function createDagArrowMarkers(defs) {
+        const markerEntries = Object.entries(RELATION_STYLES).map(([key, st]) => [key, st.color]);
+        markerEntries.push(["default", OTHER_RELATION_COLOR]);
+        return markerEntries.map(([key, color]) => {
+          const m = defs.append("marker")
+            .attr("id", "arrow-" + key)
+            .attr("viewBox", "0 -5 10 10")
+            .attr("refX", 10)
+            .attr("refY", 0)
+            .attr("markerUnits", "userSpaceOnUse")
+            .attr("orient", "auto");
+          m.append("path").attr("d", "M0,-5L10,0L0,5").attr("fill", color);
+          return m;
+        });
+      }
+
       function renderDagView(preserveViewport = false) {
         const svgEl = document.getElementById("dag-svg");
         const hasVisibleBox = (svgEl.clientWidth || 0) > 0;
@@ -2282,30 +2319,7 @@
         dagLabelRefresh = function() {};
         if (!nodes.length) return;
 
-        const defs = dagSvg.append("defs");
-        const markerColors = {
-          "subClassOf": SEMANTIC_PALETTE.teal,
-          "part_of": SEMANTIC_PALETTE.amber,
-          "hierarchical": SEMANTIC_PALETTE.amber,
-          "develops_from": SEMANTIC_PALETTE.emerald,
-          "derives_from": SEMANTIC_PALETTE.emerald,
-          "occurs_in": SEMANTIC_PALETTE.indigo,
-          "located_in": SEMANTIC_PALETTE.indigo,
-          "regulates": SEMANTIC_PALETTE.rose,
-          "default": OTHER_RELATION_COLOR
-        };
-        const markerSel = [];
-        Object.entries(markerColors).forEach(([key, color]) => {
-          const m = defs.append("marker")
-            .attr("id", "arrow-" + key)
-            .attr("viewBox", "0 -5 10 10")
-            .attr("refX", 10)
-            .attr("refY", 0)
-            .attr("markerUnits", "userSpaceOnUse")
-            .attr("orient", "auto");
-          m.append("path").attr("d", "M0,-5L10,0L0,5").attr("fill", color);
-          markerSel.push(m);
-        });
+        const markerSel = createDagArrowMarkers(dagSvg.append("defs"));
 
         const g = dagSvg.append("g").attr("class", "dag-RootGroup");
         let currentK = 1;
@@ -2330,7 +2344,10 @@
           .attr("stroke-opacity", d => (highlightRootPath && !d.on_root_path) ? 0.28 : 0.78)
           .attr("stroke-width", d => (highlightRootPath && d.on_root_path) ? 3.0 : 1.6)
           .attr("stroke-dasharray", d => (d.style && d.style.dasharray && d.style.dasharray !== "none") ? d.style.dasharray : null)
-          .attr("marker-end", d => "url(#arrow-" + (markerColors[d.type] ? d.type : "default") + ")");
+          .attr("marker-end", d => {
+            const normType = String(d.type || "").trim();
+            return "url(#arrow-" + (getRelationStyle(normType) ? normType : "default") + ")";
+          });
 
         const edgeLabels = edgeElements.append("text")
           .attr("class", "dag-edge-label")
@@ -2526,6 +2543,41 @@
         treeLabelRefresh();
       }
 
+      function initializeTreeCollapseState(root, preserveViewport) {
+        const collapse = d => {
+          if (d.children) {
+            d._children = d.children;
+            d.children = null;
+          }
+        };
+        if (preserveViewport && treeStateInitialized) {
+          // Keep the user's expand/collapse choices across re-renders.
+          root.descendants().forEach(d => {
+            if (collapsedTreeIds.has(treeNodeKey(d))) collapse(d);
+          });
+          return;
+        }
+        // Open on the lineage: expand root-to-term paths and the term itself;
+        // every other branch starts collapsed and shows its hidden count.
+        collapsedTreeIds.clear();
+        const all = root.descendants();
+        // The term can occur under several top-level ancestors; only its
+        // deepest occurrence (the full lineage from the ontology root) opens.
+        let primary = null;
+        all.forEach(d => {
+          if (d.data.is_target && (!primary || d.depth > primary.depth)) primary = d;
+        });
+        const keep = new Set(primary ? primary.ancestors() : []);
+        all.forEach(d => {
+          if (d.data.__forest || keep.has(d)) return;
+          if (d.children) {
+            collapsedTreeIds.add(treeNodeKey(d));
+            collapse(d);
+          }
+        });
+        treeStateInitialized = true;
+      }
+
       function renderCollapsibleTreeView(preserveViewport = false) {
         const svgEl = document.getElementById("tree-svg");
         if (!window.d3) {
@@ -2551,38 +2603,7 @@
         const isForest = treesData.length > 1;
         const layoutRoot = isForest ? { __forest: true, children: treesData } : treesData[0];
         const root = d3.hierarchy(layoutRoot, d => d.children);
-        const collapse = d => {
-          if (d.children) {
-            d._children = d.children;
-            d.children = null;
-          }
-        };
-        if (preserveViewport && treeStateInitialized) {
-          // Keep the user's expand/collapse choices across re-renders.
-          root.descendants().forEach(d => {
-            if (collapsedTreeIds.has(treeNodeKey(d))) collapse(d);
-          });
-        } else {
-          // Open on the lineage: expand root-to-term paths and the term itself;
-          // every other branch starts collapsed and shows its hidden count.
-          collapsedTreeIds.clear();
-          const all = root.descendants();
-          // The term can occur under several top-level ancestors; only its
-          // deepest occurrence (the full lineage from the ontology root) opens.
-          let primary = null;
-          all.forEach(d => {
-            if (d.data.is_target && (!primary || d.depth > primary.depth)) primary = d;
-          });
-          const keep = new Set(primary ? primary.ancestors() : []);
-          all.forEach(d => {
-            if (d.data.__forest || keep.has(d)) return;
-            if (d.children) {
-              collapsedTreeIds.add(treeNodeKey(d));
-              collapse(d);
-            }
-          });
-          treeStateInitialized = true;
-        }
+        initializeTreeCollapseState(root, preserveViewport);
         // Fixed spacing per node: the tree grows instead of squeezing labels.
         const treeLayout = d3.tree()
           .nodeSize([TREE_ROW_SPACING, TREE_COL_SPACING])
@@ -2729,40 +2750,6 @@
       // Mirrors scripts/visualize_hierarchy.build_hierarchy_payload so an uploaded
       // raw OLS4 term.json is turned into a graph from its own content only.
       // ==========================================================================
-      const RELATION_LIST_KEYS = [
-        "parents", "children", "ancestors", "descendants",
-        "hierarchicalParents", "hierarchicalChildren",
-        "hierarchicalAncestors", "hierarchicalDescendants"
-      ];
-      const RELATION_STYLES = {
-        subClassOf: ["solid", "none", false, "taxonomic", "is_a (subClassOf)"],
-        part_of: ["dashed", "6,4", true, "partonomic", "part_of"],
-        develops_from: ["dashed", "8,4", true, "developmental", "develops_from"],
-        derives_from: ["dashed", "8,4", true, "developmental", "derives_from"],
-        occurs_in: ["dotted", "3,3", true, "spatial", "occurs_in"],
-        located_in: ["dotted", "3,3", true, "spatial", "located_in"],
-        regulates: ["dotted", "4,3", true, "regulatory", "regulates"],
-        hierarchical: ["dashed", "2,3", true, "hierarchical", "hierarchical"]
-      };
-      const INVERSE_GRAPH_RELATIONS = new Set(["has_part", "bfo_0000051"]);
-      const EXTERNAL_DB_URL_TEMPLATES = {
-        MESH: "https://meshb.nlm.nih.gov/record/ui?ui={id}",
-        MSH: "https://meshb.nlm.nih.gov/record/ui?ui={id}",
-        OMIM: "https://www.omim.org/entry/{id}",
-        MIM: "https://www.omim.org/entry/{id}",
-        PMID: "https://pubmed.ncbi.nlm.nih.gov/{id}/",
-        WIKIPEDIA: "https://en.wikipedia.org/wiki/{id}",
-        REACTOME: "https://reactome.org/content/detail/{id}",
-        ICD10CM: "https://icd.who.int/browse10/2019/en#/{id}",
-        ICD10: "https://icd.who.int/browse10/2019/en#/{id}",
-        UMLS: "https://uts.nlm.nih.gov/uts/umls/concept/{id}",
-        UMLS_CUI: "https://uts.nlm.nih.gov/uts/umls/concept/{id}",
-        SNOMEDCT_US: "https://browser.ihtsdotools.org/?perspective=full&conceptId1={id}",
-        MEDDRA: "https://www.meddra.org/"
-      };
-      const MAX_TREE_DEPTH = 40;
-      const MAX_TREE_NODES = 2000;
-
       function cmpStr(a, b) {
         return a < b ? -1 : (a > b ? 1 : 0);
       }
@@ -2770,6 +2757,16 @@
       function cleanScalarText(val) {
         if (val == null || typeof val === "object" || typeof val === "boolean") return "";
         return String(val).trim();
+      }
+
+      function objectItems(raw) {
+        return Array.isArray(raw)
+          ? raw.filter(i => i && typeof i === "object" && !Array.isArray(i))
+          : [];
+      }
+
+      function extractRelationItems(relations, termData, key) {
+        return objectItems(relations[key] || termData[key]);
       }
 
       function extractHttpUrlTail(cleaned) {
@@ -2826,11 +2823,17 @@
         return nid || "";
       }
 
+      function encodeUriComponentStrict(v) {
+        return encodeURIComponent(String(v)).replace(
+          /[!'()*]/g,
+          c => "%" + c.charCodeAt(0).toString(16).toUpperCase()
+        );
+      }
+
       function doubleEncodeIri(iri) {
         const s = String(iri || "").trim();
         if (!s) return "";
-        const enc = v => encodeURIComponent(v).replace(/[!'()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
-        return enc(enc(s));
+        return encodeUriComponentStrict(encodeUriComponentStrict(s));
       }
 
       function iriToOboId(value) {
@@ -2867,11 +2870,9 @@
         const lower = cleaned.toLowerCase().split(" ").join("_");
         if (["subclassof", "is_a", "is-a", "rdfs:subclassof"].includes(lower) || cleaned.endsWith("#subClassOf")) return "subClassOf";
         if (lower.includes("bfo_0000050") || lower === "part_of") return "part_of";
-        if (lower.includes("ro_0002202") || lower.includes("develops_from")) return "develops_from";
-        if (lower.includes("ro_0001000") || lower.includes("derives_from")) return "derives_from";
-        if (lower.includes("bfo_0000066") || lower.includes("occurs_in")) return "occurs_in";
-        if (lower.includes("ro_0001025") || lower.includes("located_in")) return "located_in";
-        if (["ro_0002211", "ro_0002212", "ro_0002213", "regulates"].some(k => lower.includes(k))) return "regulates";
+        for (const [canonical, tokens] of RELATION_SUBSTRING_MATCHERS) {
+          if (tokens.some(tok => lower.includes(tok))) return canonical;
+        }
         return cleaned;
       }
 
@@ -2881,8 +2882,9 @@
             const txt = cleanScalarText(item);
             if (txt) return txt;
           }
-        } else if (typeof t.description === "string" && t.description.trim()) {
-          return t.description.trim();
+        } else {
+          const txt = cleanScalarText(t.description);
+          if (txt) return txt;
         }
         const od = t.obo_definition_citation;
         if (Array.isArray(od)) {
@@ -2905,16 +2907,23 @@
         return single ? [single] : [];
       }
 
+      function normalizeSynonymScope(rawScope) {
+        const scope = cleanScalarText(rawScope).toUpperCase();
+        if (!scope) return "";
+        for (const canonical of ["EXACT", "BROAD", "NARROW"]) {
+          if (scope.includes(canonical)) return canonical;
+        }
+        return "RELATED";
+      }
+
       function extractSynonyms(t) {
         const out = [];
         const seen = new Set();
         const seenNames = new Set();
-        (Array.isArray(t.obo_synonym) ? t.obo_synonym : []).forEach(s => {
-          if (!s || typeof s !== "object") return;
+        objectItems(t.obo_synonym).forEach(s => {
           const name = cleanScalarText(s.name);
           if (!name) return;
-          const raw = cleanScalarText(s.scope).toUpperCase();
-          const scope = !raw ? "" : raw.includes("EXACT") ? "EXACT" : raw.includes("BROAD") ? "BROAD" : raw.includes("NARROW") ? "NARROW" : "RELATED";
+          const scope = normalizeSynonymScope(s.scope);
           const xrefs = [];
           if (Array.isArray(s.xrefs)) {
             s.xrefs.forEach(xr => {
@@ -2945,91 +2954,102 @@
       }
 
       function extractXrefs(t) {
-        return (Array.isArray(t.obo_xref) ? t.obo_xref : [])
-          .filter(x => x && typeof x === "object")
+        return objectItems(t.obo_xref)
           .map(x => {
             const database = cleanScalarText(x.database);
             const id = cleanScalarText(x.id);
             if (!database && !id) return null;
             let url = cleanScalarText(x.url);
-            const tpl = EXTERNAL_DB_URL_TEMPLATES[database.toUpperCase()];
-            if (!url && tpl && id) url = tpl.replace("{id}", id);
+            const dbKey = database.toUpperCase();
+            const tpl = Object.prototype.hasOwnProperty.call(EXTERNAL_DB_URL_TEMPLATES, dbKey)
+              ? EXTERNAL_DB_URL_TEMPLATES[dbKey]
+              : "";
+            if (!url && tpl && id) url = tpl.replace("{id}", () => encodeUriComponentStrict(id));
             return { database: database, id: id, description: cleanScalarText(x.description), url: url };
           })
           .filter(Boolean);
       }
 
-      function buildHierarchyFromTerm(termData, fileName) {
-        const targetId = canonicalNodeId(termData);
-        if (!targetId) throw new Error("The file has no term identifier (obo_id, short_form or iri).");
-        const relations = (termData.relations && typeof termData.relations === "object" && !Array.isArray(termData.relations)) ? termData.relations : {};
-        const relList = key => {
-          const items = relations[key] || termData[key] || [];
-          return Array.isArray(items) ? items.filter(i => i && typeof i === "object") : [];
-        };
+      function registerTermNode(nodesById, iriToId, raw, isTarget) {
+        const nid = canonicalNodeId(raw);
+        if (!nid) return null;
+        const prev = nodesById.get(nid);
+        const rawIri = (typeof raw.iri === "string" && raw.iri.trim()) ? raw.iri.trim() : "";
+        const iri = rawIri || (prev && prev.iri) || safeOboIri(nid);
+        if (iri) iriToId.set(iri, nid);
+        iriToId.set(nid, nid);
+        const syns = extractSynonyms(raw);
+        const xrs = extractXrefs(raw);
+        const cmts = extractAnnotationList(raw, "comment");
+        const cons = extractAnnotationList(raw, "consider");
+        let subsets = (prev && prev.subsets) ? [...prev.subsets] : [];
+        if (Array.isArray(raw.in_subset)) {
+          subsets = raw.in_subset.map(cleanScalarText).filter(Boolean);
+        } else if (typeof raw.in_subset === "string" && raw.in_subset.trim()) {
+          subsets = [raw.in_subset.trim()];
+        }
+        const replacedBy = cleanScalarText(raw.term_replaced_by) || (prev && prev.term_replaced_by) || null;
+        nodesById.set(nid, {
+          id: nid,
+          iri: iri,
+          label: cleanScalarText(raw.label) || (prev && prev.label) || nid,
+          ontology: cleanScalarText(raw.ontology_prefix) || (prev && prev.ontology) || (nid.includes(":") ? nid.split(":")[0].toUpperCase() : ""),
+          definition: extractDefinition(raw) || (prev && prev.definition) || "",
+          is_target: Boolean(isTarget || (prev && prev.is_target)),
+          is_root: Boolean(raw.is_root || (prev && prev.is_root)),
+          is_obsolete: Boolean(raw.is_obsolete || (prev && prev.is_obsolete)),
+          term_replaced_by: replacedBy,
+          consider: cons.length ? cons : ((prev && prev.consider) || []),
+          depth: 0,
+          on_root_path: false,
+          synonyms: syns.length ? syns : ((prev && prev.synonyms) || []),
+          xrefs: xrs.length ? xrs : ((prev && prev.xrefs) || []),
+          comments: cmts.length ? cmts : ((prev && prev.comments) || []),
+          subsets: subsets
+        });
+        return nid;
+      }
 
+      function collectTermNodes(termData, relations, graphBlock, lineageRecords) {
         const nodesById = new Map();
         const iriToId = new Map();
-        function registerNode(raw, isTarget) {
-          const nid = canonicalNodeId(raw);
-          if (!nid) return null;
-          const prev = nodesById.get(nid);
-          const rawIri = (typeof raw.iri === "string" && raw.iri.trim()) ? raw.iri.trim() : "";
-          const iri = rawIri || (prev && prev.iri) || safeOboIri(nid);
-          if (iri) iriToId.set(iri, nid);
-          iriToId.set(nid, nid);
-          const syns = extractSynonyms(raw);
-          const xrs = extractXrefs(raw);
-          const cmts = extractAnnotationList(raw, "comment");
-          const cons = extractAnnotationList(raw, "consider");
-          let subsets = (prev && prev.subsets) ? [...prev.subsets] : [];
-          if (Array.isArray(raw.in_subset)) {
-            subsets = raw.in_subset.map(cleanScalarText).filter(Boolean);
-          } else if (typeof raw.in_subset === "string" && raw.in_subset.trim()) {
-            subsets = [raw.in_subset.trim()];
-          }
-          const replacedBy = cleanScalarText(raw.term_replaced_by) || (prev && prev.term_replaced_by) || null;
-          nodesById.set(nid, {
-            id: nid,
-            iri: iri,
-            label: cleanScalarText(raw.label) || (prev && prev.label) || nid,
-            ontology: cleanScalarText(raw.ontology_prefix) || (prev && prev.ontology) || (nid.includes(":") ? nid.split(":")[0].toUpperCase() : ""),
-            definition: extractDefinition(raw) || (prev && prev.definition) || "",
-            is_target: Boolean(isTarget || (prev && prev.is_target)),
-            is_root: Boolean(raw.is_root || (prev && prev.is_root)),
-            is_obsolete: Boolean(raw.is_obsolete || (prev && prev.is_obsolete)),
-            term_replaced_by: replacedBy,
-            consider: cons.length ? cons : ((prev && prev.consider) || []),
-            depth: 0,
-            on_root_path: false,
-            synonyms: syns.length ? syns : ((prev && prev.synonyms) || []),
-            xrefs: xrs.length ? xrs : ((prev && prev.xrefs) || []),
-            comments: cmts.length ? cmts : ((prev && prev.comments) || []),
-            subsets: subsets
-          });
-          return nid;
+        registerTermNode(nodesById, iriToId, termData, true);
+        RELATION_LIST_KEYS.forEach(k =>
+          extractRelationItems(relations, termData, k).forEach(item => registerTermNode(nodesById, iriToId, item, false))
+        );
+        if (graphBlock && typeof graphBlock === "object") {
+          objectItems(graphBlock.nodes).forEach(n => registerTermNode(nodesById, iriToId, n, false));
         }
-
-        registerNode(termData, true);
-        RELATION_LIST_KEYS.forEach(k => relList(k).forEach(item => registerNode(item, false)));
-        const graphBlock = relations.graph || termData.graph;
-        if (graphBlock && typeof graphBlock === "object" && Array.isArray(graphBlock.nodes)) {
-          graphBlock.nodes.forEach(n => n && typeof n === "object" && registerNode(n, false));
-        }
-        const lineageRecords = Array.isArray(relations.lineage) ? relations.lineage : [];
         lineageRecords.forEach(rec => {
-          if (!rec || typeof rec !== "object") return;
-          registerNode(rec, false);
-          ["parents", "hierarchicalParents"].forEach(k => {
-            if (Array.isArray(rec[k])) {
-              rec[k].forEach(item => item && typeof item === "object" && registerNode(item, false));
-            }
-          });
+          registerTermNode(nodesById, iriToId, rec, false);
+          ["parents", "hierarchicalParents"].forEach(k =>
+            objectItems(rec[k]).forEach(item => registerTermNode(nodesById, iriToId, item, false))
+          );
         });
+        return { nodesById: nodesById, iriToId: iriToId };
+      }
 
+      function addPairedEdges(isaItems, hierItems, emit) {
+        const directIds = new Set();
+        isaItems.forEach(item => {
+          const otherId = canonicalNodeId(item);
+          if (otherId) {
+            directIds.add(otherId);
+            emit(otherId, item.relation_type || "subClassOf");
+          }
+        });
+        hierItems.forEach(item => {
+          const otherId = canonicalNodeId(item);
+          if (!otherId) return;
+          emit(otherId, item.relation_type || (directIds.has(otherId) ? "subClassOf" : null));
+        });
+      }
+
+      function wireTermEdges(targetId, termData, relations, graphBlock, lineageRecords, nodesById, iriToId) {
         const edgesByKey = new Map();
         const edgePairs = new Set();
         const resolveId = raw => raw ? (iriToId.get(raw) || canonicalNodeId(raw)) : null;
+
         function addEdge(src, tgt, rawType) {
           if (!src || !tgt || src === tgt || !nodesById.has(src) || !nodesById.has(tgt)) return;
           const type = normalizeRelationType(rawType);
@@ -3038,23 +3058,30 @@
           const key = src + "|" + tgt + "|" + type;
           if (edgesByKey.has(key)) return;
           edgePairs.add(src + "|" + tgt);
-          const st = RELATION_STYLES[type] || ["dotted", "4,3", true, "other", type];
+          const st = getRelationStyle(type) || {
+            pattern: "dotted",
+            dasharray: "4,3",
+            is_hierarchical: true,
+            category: "other",
+            display_label: type,
+            stroke: OTHER_RELATION_COLOR,
+            color: OTHER_RELATION_COLOR
+          };
           edgesByKey.set(key, {
             id: src + "->" + tgt + ":" + type,
             source: src,
             target: tgt,
             type: type,
-            label: st[4],
-            is_hierarchical: st[2],
+            label: st.display_label,
+            is_hierarchical: st.is_hierarchical,
             on_root_path: false,
-            style: { stroke: resolveRelationColor(type), color: resolveRelationColor(type), pattern: st[0], dasharray: st[1], category: st[3] }
+            style: { stroke: st.stroke, color: st.color, pattern: st.pattern, dasharray: st.dasharray, category: st.category }
           });
         }
 
         // 1. /graph edges are subject -> object; reverse for top-down display.
-        if (graphBlock && typeof graphBlock === "object" && Array.isArray(graphBlock.edges)) {
-          graphBlock.edges.forEach(ge => {
-            if (!ge || typeof ge !== "object") return;
+        if (graphBlock && typeof graphBlock === "object") {
+          objectItems(graphBlock.edges).forEach(ge => {
             const rawLabel = ge.label || ge.uri;
             if (!rawLabel) return;
             const sid = resolveId(String(ge.source || ""));
@@ -3065,44 +3092,31 @@
             else addEdge(tid, sid, rawLabel);
           });
         }
-        // 2. /parents and /children are is-a relations.
-        const directParents = new Set();
-        relList("parents").forEach(p => {
-          const pid = canonicalNodeId(p);
-          if (pid) { directParents.add(pid); addEdge(pid, targetId, p.relation_type || "subClassOf"); }
-        });
-        const directChildren = new Set();
-        relList("children").forEach(c => {
-          const cid = canonicalNodeId(c);
-          if (cid) { directChildren.add(cid); addEdge(targetId, cid, c.relation_type || "subClassOf"); }
-        });
-        // 3. Hierarchical relations: typed from the item, else the is-a lists, else "hierarchical".
-        relList("hierarchicalParents").forEach(hp => {
-          const hid = canonicalNodeId(hp);
-          addEdge(hid, targetId, hp.relation_type || (directParents.has(hid) ? "subClassOf" : null));
-        });
-        relList("hierarchicalChildren").forEach(hc => {
-          const hid = canonicalNodeId(hc);
-          addEdge(targetId, hid, hc.relation_type || (directChildren.has(hid) ? "subClassOf" : null));
-        });
-        // 4. Lineage records: each ancestor's own parents.
+        // 2. /parents, /children, /hierarchicalParents, /hierarchicalChildren.
+        addPairedEdges(
+          extractRelationItems(relations, termData, "parents"),
+          extractRelationItems(relations, termData, "hierarchicalParents"),
+          (pid, rel) => addEdge(pid, targetId, rel)
+        );
+        addPairedEdges(
+          extractRelationItems(relations, termData, "children"),
+          extractRelationItems(relations, termData, "hierarchicalChildren"),
+          (cid, rel) => addEdge(targetId, cid, rel)
+        );
+        // 3. Lineage records: each ancestor's own parents.
         lineageRecords.forEach(rec => {
-          if (!rec || typeof rec !== "object") return;
           const childId = resolveId(String(rec.iri || "")) || canonicalNodeId(rec);
-          const isa = new Set();
-          (Array.isArray(rec.parents) ? rec.parents : []).forEach(p => {
-            if (!p || typeof p !== "object") return;
-            const pid = canonicalNodeId(p);
-            if (pid) { isa.add(pid); addEdge(pid, childId, p.relation_type || "subClassOf"); }
-          });
-          (Array.isArray(rec.hierarchicalParents) ? rec.hierarchicalParents : []).forEach(hp => {
-            if (!hp || typeof hp !== "object") return;
-            const hid = canonicalNodeId(hp);
-            addEdge(hid, childId, hp.relation_type || (isa.has(hid) ? "subClassOf" : null));
-          });
+          if (!childId) return;
+          addPairedEdges(
+            objectItems(rec.parents),
+            objectItems(rec.hierarchicalParents),
+            (pid, rel) => addEdge(pid, childId, rel)
+          );
         });
+        return edgesByKey;
+      }
 
-        // Keep only the undirected connected component of targetId.
+      function pruneToConnectedComponent(nodesById, edgesByKey, targetId) {
         const undirectedAdj = new Map();
         nodesById.forEach((_, id) => undirectedAdj.set(id, new Set()));
         edgesByKey.forEach(e => {
@@ -3122,7 +3136,10 @@
         const edgesList = Array.from(edgesByKey.values())
           .filter(e => connected.has(e.source) && connected.has(e.target))
           .sort((a, b) => cmpStr(a.source, b.source) || cmpStr(a.target, b.target) || cmpStr(a.type, b.type));
+        return { edgesList: edgesList, unconnected: unconnected };
+      }
 
+      function buildAdjacencyMaps(nodesById, edgesList) {
         const incoming = new Map();
         const outgoing = new Map();
         nodesById.forEach((_, id) => { incoming.set(id, []); outgoing.set(id, []); });
@@ -3131,8 +3148,10 @@
           outgoing.set(id, Array.from(new Set(outgoing.get(id))).sort(cmpStr));
           incoming.set(id, Array.from(new Set(incoming.get(id))).sort(cmpStr));
         });
+        return { incoming: incoming, outgoing: outgoing };
+      }
 
-        // Depth via bidirectional BFS from targetId, plus side-branch propagation.
+      function computeRelativeDepths(nodesById, incoming, outgoing, targetId) {
         const visitedUp = new Set([targetId]);
         let queue = [[targetId, 0]];
         for (let head = 0; head < queue.length; head++) {
@@ -3161,57 +3180,54 @@
             if (!assigned.has(pid)) { assigned.add(pid); nodesById.get(pid).depth = curD - 1; sideQueue.push(pid); }
           });
         }
+        return visitedUp;
+      }
 
-        // Top-level nodes and shortest paths down to the target.
-        let tops = Array.from(nodesById.keys()).filter(id => incoming.get(id).length === 0).sort(cmpStr);
-        if (!tops.length) tops = [targetId];
+      function findShortestPath(startId, targetId, outgoing, reachableToTarget) {
+        if (startId === targetId) return [targetId];
+        if (!reachableToTarget.has(startId)) return null;
+        const q = [startId];
+        const prev = new Map([[startId, null]]);
+        for (let head = 0; head < q.length; head++) {
+          const cur = q[head];
+          for (const nxt of outgoing.get(cur)) {
+            if (!reachableToTarget.has(nxt) || prev.has(nxt)) continue;
+            prev.set(nxt, cur);
+            if (nxt === targetId) {
+              const path = [];
+              for (let node = targetId; node !== null; node = prev.get(node)) path.push(node);
+              path.reverse();
+              return path;
+            }
+            q.push(nxt);
+          }
+        }
+        return null;
+      }
+
+      function traceRootPaths(tops, targetId, nodesById, edgesList, outgoing, visitedUp) {
         const rootPaths = [];
         const pathPairs = new Set();
         tops.forEach(rid => {
-          if (rid === targetId) { rootPaths.push([targetId]); return; }
-          if (!visitedUp.has(rid)) return;
-          const q = [rid];
-          const prev = new Map([[rid, null]]);
-          for (let head = 0; head < q.length; head++) {
-            const cur = q[head];
-            let reached = false;
-            for (const nxt of outgoing.get(cur)) {
-              if (!visitedUp.has(nxt) || prev.has(nxt)) continue;
-              prev.set(nxt, cur);
-              if (nxt === targetId) {
-                const path = [];
-                for (let node = targetId; node !== null; node = prev.get(node)) path.push(node);
-                path.reverse();
-                rootPaths.push(path);
-                path.forEach(id => { nodesById.get(id).on_root_path = true; });
-                for (let i = 0; i < path.length - 1; i++) pathPairs.add(path[i] + "|" + path[i + 1]);
-                reached = true;
-                break;
-              }
-              q.push(nxt);
-            }
-            if (reached) break;
-          }
+          const path = findShortestPath(rid, targetId, outgoing, visitedUp);
+          if (!path) return;
+          rootPaths.push(path);
+          path.forEach(id => { nodesById.get(id).on_root_path = true; });
+          for (let i = 0; i < path.length - 1; i++) pathPairs.add(path[i] + "|" + path[i + 1]);
         });
         nodesById.get(targetId).on_root_path = true;
         edgesList.forEach(e => { e.on_root_path = pathPairs.has(e.source + "|" + e.target); });
+        return rootPaths;
+      }
 
-        const typeLookup = new Map();
-        edgesList.forEach(e => {
-          const k = e.source + "|" + e.target;
-          if (!typeLookup.has(k) || e.type === "subClassOf") typeLookup.set(k, e.type);
-        });
-        nodesById.forEach((n, id) => {
-          n.parents = incoming.get(id).map(pid => ({ id: pid, label: nodesById.get(pid).label, relation: typeLookup.get(pid + "|" + id) }));
-          n.children = outgoing.get(id).map(cid => ({ id: cid, label: nodesById.get(cid).label, relation: typeLookup.get(id + "|" + cid) }));
-        });
-
+      function buildHierarchyForest(tops, nodesById, outgoing, typeLookup) {
         const cmpByLabel = (a, b) => cmpStr(nodesById.get(a).label.toLowerCase(), nodesById.get(b).label.toLowerCase()) || cmpStr(a, b);
         const sortedOutgoing = new Map();
         outgoing.forEach((cids, id) => sortedOutgoing.set(id, [...cids].sort(cmpByLabel)));
         const hardNodeCap = MAX_TREE_NODES * 2;
         const pathVisited = new Set();
         let treeNodeCount = 0;
+
         function buildTree(id, rel, depth) {
           treeNodeCount += 1;
           const n = nodesById.get(id);
@@ -3241,16 +3257,46 @@
             children: kids
           };
         }
-        const trees = [...tops].sort(cmpByLabel).map(rid => {
+
+        return [...tops].sort(cmpByLabel).map(rid => {
           pathVisited.add(rid);
           const tree = buildTree(rid, "root", 0);
           pathVisited.delete(rid);
           return tree;
         });
+      }
 
+      function buildHierarchyFromTerm(termData, fileName) {
+        const targetId = canonicalNodeId(termData);
+        if (!targetId) throw new Error("The file has no term identifier (obo_id, short_form or iri).");
+        const relations = (termData.relations && typeof termData.relations === "object" && !Array.isArray(termData.relations)) ? termData.relations : {};
+        const graphBlock = relations.graph || termData.graph;
+        const lineageRecords = objectItems(relations.lineage);
+
+        const { nodesById, iriToId } = collectTermNodes(termData, relations, graphBlock, lineageRecords);
+        const edgesByKey = wireTermEdges(targetId, termData, relations, graphBlock, lineageRecords, nodesById, iriToId);
+        const { edgesList, unconnected } = pruneToConnectedComponent(nodesById, edgesByKey, targetId);
+        const { incoming, outgoing } = buildAdjacencyMaps(nodesById, edgesList);
+        const visitedUp = computeRelativeDepths(nodesById, incoming, outgoing, targetId);
+
+        let tops = Array.from(nodesById.keys()).filter(id => incoming.get(id).length === 0).sort(cmpStr);
+        if (!tops.length) tops = [targetId];
+        const rootPaths = traceRootPaths(tops, targetId, nodesById, edgesList, outgoing, visitedUp);
+
+        const typeLookup = new Map();
+        edgesList.forEach(e => {
+          const k = e.source + "|" + e.target;
+          if (!typeLookup.has(k) || e.type === "subClassOf") typeLookup.set(k, e.type);
+        });
+        nodesById.forEach((n, id) => {
+          n.parents = incoming.get(id).map(pid => ({ id: pid, label: nodesById.get(pid).label, relation: typeLookup.get(pid + "|" + id) }));
+          n.children = outgoing.get(id).map(cid => ({ id: cid, label: nodesById.get(cid).label, relation: typeLookup.get(id + "|" + cid) }));
+        });
+
+        const trees = buildHierarchyForest(tops, nodesById, outgoing, typeLookup);
         const nodesList = Array.from(nodesById.values()).sort((a, b) => (a.depth - b.depth) || cmpStr(a.label.toLowerCase(), b.label.toLowerCase()) || cmpStr(a.id, b.id));
         const target = nodesById.get(targetId);
-        const relationCounts = {};
+        const relationCounts = Object.create(null);
         edgesList.forEach(e => { relationCounts[e.type] = (relationCounts[e.type] || 0) + 1; });
         const rawRelationCounts = {};
         RELATION_LIST_KEYS.forEach(k => { const arr = relations[k] || termData[k]; if (Array.isArray(arr)) rawRelationCounts[k] = arr.length; });
@@ -3331,35 +3377,40 @@
         };
       }
 
+      function isPlainObject(val) {
+        return Boolean(val && typeof val === "object" && !Array.isArray(val));
+      }
+
       function isValidProcessedPayload(obj) {
         return Boolean(
-          obj &&
-          typeof obj === "object" &&
-          !Array.isArray(obj) &&
-          obj.target_term &&
-          typeof obj.target_term === "object" &&
-          !Array.isArray(obj.target_term) &&
-          Array.isArray(obj.nodes)
+          isPlainObject(obj) &&
+          isPlainObject(obj.target_term) &&
+          Array.isArray(obj.nodes) &&
+          Array.isArray(obj.edges)
         );
       }
 
+      function sanitizeProcessedPayload(raw, sourceOverride, fileName) {
+        if (!isValidProcessedPayload(raw)) return null;
+        const copy = { ...raw };
+        delete copy.examples;
+        delete copy.presets;
+        delete copy.__key;
+        if (sourceOverride) copy.source = sourceOverride;
+        if (fileName !== undefined) copy.source_file = fileName || "";
+        copy.ontology_profile = isPlainObject(raw.ontology_profile) ? raw.ontology_profile : null;
+        copy.repository_stats = isPlainObject(raw.repository_stats) ? raw.repository_stats : null;
+        return copy;
+      }
+
       function processUploadedJson(parsed, fileName) {
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        if (!isPlainObject(parsed)) {
           throw new Error("Expected a JSON object.");
         }
         // Processed hierarchy_graph.json / pipeline payload: use as-is, with only
         // the metadata contained in the file itself.
-        if (isValidProcessedPayload(parsed) && Array.isArray(parsed.edges)) {
-          const copy = { ...parsed };
-          delete copy.examples;
-          delete copy.presets;
-          delete copy.__key;
-          copy.source = "upload";
-          copy.source_file = fileName || "";
-          copy.ontology_profile = (parsed.ontology_profile && typeof parsed.ontology_profile === "object") ? parsed.ontology_profile : null;
-          copy.repository_stats = (parsed.repository_stats && typeof parsed.repository_stats === "object") ? parsed.repository_stats : null;
-          return copy;
-        }
+        const sanitized = sanitizeProcessedPayload(parsed, "upload", fileName || "");
+        if (sanitized) return sanitized;
         // Raw OLS4 term.json
         if (parsed.obo_id || parsed.iri || parsed.short_form) {
           return buildHierarchyFromTerm(parsed, fileName);
@@ -3455,6 +3506,7 @@
           if (title) {
             document.getElementById("active-component-title").textContent = title;
           }
+          if (tabKey === "3d") schedule3DFrame();
           if (tabKey === "dag") renderDagView(true);
           if (tabKey === "tree") renderCollapsibleTreeView(true);
         });
@@ -3463,7 +3515,9 @@
       // ==========================================================================
       // Server-Sent Events (SSE) Live Streaming & Incremental API
       // ==========================================================================
-      function safeSameOriginSseUrl(raw) {
+      const ALLOWED_SSE_QUERY_PATHS = new Set(["/events", "/stream"]);
+
+      function safeSameOriginSseUrl(raw, requireAllowlistedPath = false) {
         const s = String(raw || "").trim();
         if (!s) return "";
         if (window.location.protocol !== "http:" && window.location.protocol !== "https:") {
@@ -3471,10 +3525,16 @@
         }
         try {
           const resolved = new URL(s, window.location.href);
-          if ((resolved.protocol === "http:" || resolved.protocol === "https:") &&
-              resolved.origin === window.location.origin) {
-            return resolved.href;
+          if ((resolved.protocol !== "http:" && resolved.protocol !== "https:") ||
+              resolved.origin !== window.location.origin ||
+              resolved.username || resolved.password) {
+            return "";
           }
+          if (requireAllowlistedPath &&
+              (!ALLOWED_SSE_QUERY_PATHS.has(resolved.pathname) || resolved.search || resolved.hash)) {
+            return "";
+          }
+          return resolved.href;
         } catch (_) {}
         return "";
       }
@@ -3483,17 +3543,18 @@
         if (typeof window.EventSource === "undefined") return;
         const params = new URLSearchParams(window.location.search || "");
         const requestedSse = params.get("sse") || params.get("sse_url");
+        const configuredSse = typeof OLS_CONFIG.sse_url === "string" ? OLS_CONFIG.sse_url : "";
         const sseUrl = requestedSse
-          ? safeSameOriginSseUrl(requestedSse)
-          : safeSameOriginSseUrl("/events");
+          ? safeSameOriginSseUrl(requestedSse, true)
+          : (configuredSse ? safeSameOriginSseUrl(configuredSse, false) : "");
         if (!sseUrl) return;
 
         try {
           const es = new EventSource(sseUrl);
           es.addEventListener("message", (evt) => {
             try {
-              const incoming = JSON.parse(evt.data);
-              if (isValidProcessedPayload(incoming)) {
+              const incoming = sanitizeProcessedPayload(JSON.parse(evt.data), "stream");
+              if (incoming) {
                 registerDataset(incoming);
                 loadActivePayload(incoming, { preserveViewport: true });
               }
@@ -3507,9 +3568,10 @@
 
       window.__OLS_DASHBOARD_API__ = {
         pushIncrementalUpdate: function(payload) {
-          if (isValidProcessedPayload(payload)) {
-            registerDataset(payload);
-            loadActivePayload(payload, { preserveViewport: true });
+          const sanitized = sanitizeProcessedPayload(payload, "stream");
+          if (sanitized) {
+            registerDataset(sanitized);
+            loadActivePayload(sanitized, { preserveViewport: true });
           }
         },
         setThemeMode: function(mode) {
@@ -3527,8 +3589,8 @@
       // Initialize dashboard
       loadActivePayload(INITIAL_DATA, { preserveViewport: false });
       initLiveSSEStream();
-      requestAnimationFrame(draw3DScene);
-    })();
+      schedule3DFrame();
+    })({"relation_list_keys": ["parents", "children", "ancestors", "descendants", "hierarchicalParents", "hierarchicalChildren", "hierarchicalAncestors", "hierarchicalDescendants"], "edge_style_map": {"subClassOf": {"is_hierarchical": false, "stroke": "#0D9488", "color": "#0D9488", "pattern": "solid", "dasharray": "none", "category": "taxonomic", "display_label": "is_a (subClassOf)"}, "part_of": {"is_hierarchical": true, "stroke": "#D97706", "color": "#D97706", "pattern": "dashed", "dasharray": "6,4", "category": "partonomic", "display_label": "part_of"}, "develops_from": {"is_hierarchical": true, "stroke": "#059669", "color": "#059669", "pattern": "dashed", "dasharray": "8,4", "category": "developmental", "display_label": "develops_from"}, "derives_from": {"is_hierarchical": true, "stroke": "#059669", "color": "#059669", "pattern": "dashed", "dasharray": "8,4", "category": "developmental", "display_label": "derives_from"}, "occurs_in": {"is_hierarchical": true, "stroke": "#4F46E5", "color": "#4F46E5", "pattern": "dotted", "dasharray": "3,3", "category": "spatial", "display_label": "occurs_in"}, "located_in": {"is_hierarchical": true, "stroke": "#4F46E5", "color": "#4F46E5", "pattern": "dotted", "dasharray": "3,3", "category": "spatial", "display_label": "located_in"}, "regulates": {"is_hierarchical": true, "stroke": "#E11D48", "color": "#E11D48", "pattern": "dotted", "dasharray": "4,3", "category": "regulatory", "display_label": "regulates"}, "hierarchical": {"is_hierarchical": true, "stroke": "#D97706", "color": "#D97706", "pattern": "dashed", "dasharray": "2,3", "category": "hierarchical", "display_label": "hierarchical"}}, "inverse_graph_relations": ["bfo_0000051", "has_part"], "external_db_url_templates": {"MESH": "https://meshb.nlm.nih.gov/record/ui?ui={id}", "MSH": "https://meshb.nlm.nih.gov/record/ui?ui={id}", "OMIM": "https://www.omim.org/entry/{id}", "MIM": "https://www.omim.org/entry/{id}", "PMID": "https://pubmed.ncbi.nlm.nih.gov/{id}/", "WIKIPEDIA": "https://en.wikipedia.org/wiki/{id}", "REACTOME": "https://reactome.org/content/detail/{id}", "ICD10CM": "https://icd.who.int/browse10/2019/en#/{id}", "ICD10": "https://icd.who.int/browse10/2019/en#/{id}", "UMLS": "https://uts.nlm.nih.gov/uts/umls/concept/{id}", "UMLS_CUI": "https://uts.nlm.nih.gov/uts/umls/concept/{id}", "SNOMEDCT_US": "https://browser.ihtsdotools.org/?perspective=full\u0026conceptId1={id}", "MEDDRA": "https://www.meddra.org/"}, "max_tree_depth": 40, "max_tree_nodes": 2000, "relation_substring_matchers": [["develops_from", ["ro_0002202", "develops_from"]], ["derives_from", ["ro_0001000", "derives_from"]], ["occurs_in", ["bfo_0000066", "occurs_in"]], ["located_in", ["ro_0001025", "located_in"]], ["regulates", ["ro_0002211", "ro_0002212", "ro_0002213", "regulates"]]], "sse_url": ""});
   </script>
 </body>
 </html>

@@ -503,16 +503,23 @@ process.stdout.write(JSON.stringify(window.__OLS_PROCESS_UPLOAD__(raw, "upload.j
         "ontology_name": "go",
         "ontology_prefix": "GO",
         "annotation": {"comment": ["Curation comment"]},
-        "obo_xref": [{"database": "OMIM", "id": "125853", "description": "Diabetes"}],
+        "obo_xref": [
+            ["nested-array-ignored"],
+            {"database": "OMIM", "id": "125853", "description": "Diabetes"},
+            {"database": "OMIM", "id": "../125853?a=1&b=$&#frag", "description": "Encoded"},
+        ],
         "relations": {
             "parents": [{"obo_id": "GO:0043231", "label": "organelle"}],
             "graph": {
                 "nodes": [
                     {"obo_id": "GO:0005634", "label": "nucleus"},
                     {"iri": "http://example.org/obo?v=1#GO_0005635", "label": 99},
+                    {"obo_id": "GO:0005636", "label": "proto child"},
                 ],
                 "edges": [
-                    {"source": "GO_0005635", "target": "GO_0005634", "label": "part_of"}
+                    {"source": "GO_0005635", "target": "GO_0005634", "label": "part_of"},
+                    {"source": "GO_0005636", "target": "GO_0005634", "label": "constructor"},
+                    {"source": "GO_0005636", "target": "GO_0005634", "label": "__proto__"},
                 ],
             },
             "lineage": [
@@ -567,6 +574,16 @@ process.stdout.write(JSON.stringify(window.__OLS_PROCESS_UPLOAD__(raw, "upload.j
             py_out["input_summary"]["double_encoded_iri"],
             msg=f"{name}: double_encoded_iri mismatch",
         )
+        if name == "synthetic_underscore_and_lineage":
+          encoded_xref = next(
+              x for x in js_out["target_term"]["xrefs"] if x["description"] == "Encoded"
+          )
+          self.assertEqual(
+              encoded_xref["url"],
+              "https://www.omim.org/entry/..%2F125853%3Fa%3D1%26b%3D%24%26%23frag",
+          )
+          self.assertEqual(js_out["metrics"]["relation_counts"]["constructor"], 1)
+          self.assertEqual(js_out["metrics"]["relation_counts"]["__proto__"], 1)
 
 if __name__ == "__main__":
   unittest.main()

@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, deque
+from collections.abc import Callable
+from itertools import pairwise
 from pathlib import Path
 import sys
 from typing import Any
+import urllib.parse
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -129,13 +132,15 @@ EXTERNAL_DB_URL_TEMPLATES: dict[str, str] = {
 MAX_TREE_DEPTH = 40
 MAX_TREE_NODES = 2000
 
-_RELATION_SUBSTRING_MATCHERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+RELATION_SUBSTRING_MATCHERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("develops_from", ("ro_0002202", "develops_from")),
     ("derives_from", ("ro_0001000", "derives_from")),
     ("occurs_in", ("bfo_0000066", "occurs_in")),
     ("located_in", ("ro_0001025", "located_in")),
     ("regulates", ("ro_0002211", "ro_0002212", "ro_0002213", "regulates")),
 )
+
+canonical_node_id = ols_utils.canonical_node_id
 
 
 def _safe_obo_iri(nid: str) -> str:
@@ -146,42 +151,6 @@ def _safe_obo_iri(nid: str) -> str:
     except ValueError:
       return nid
   return nid
-
-
-def _clean_scalar_text(val: Any) -> str:
-  """Returns stripped string for non-null scalar values, or empty string."""
-  if val is None or isinstance(val, (dict, list, bool)):
-    return ""
-  return str(val).strip()
-
-
-def canonical_node_id(item: dict[str, Any] | str) -> str | None:
-  """Extracts a canonical OBO ID (or IRI) from a term object or string.
-
-  Returns None when the item carries no usable identifier, so callers can skip
-  it instead of inventing a placeholder ID.
-  """
-  if isinstance(item, str):
-    return (ols_utils.iri_to_obo_id(item) or item.strip()) or None
-  if not isinstance(item, dict):
-    return None
-  obo_id = item.get("obo_id")
-  if obo_id and isinstance(obo_id, str) and obo_id.strip():
-    return obo_id.strip()
-  short_form = item.get("short_form")
-  if short_form and isinstance(short_form, str) and "_" in short_form:
-    prefix, local = short_form.split("_", 1)
-    if ols_utils._OBO_PREFIX_RE.fullmatch(prefix) and local.strip():  # pylint: disable=protected-access
-      return f"{prefix.upper()}:{local.strip()}"
-  raw_iri = item.get("iri")
-  iri = (
-      raw_iri
-      if isinstance(raw_iri, str) and raw_iri.strip()
-      else item.get("id")
-  )
-  if iri and isinstance(iri, str) and iri.strip():
-    return ols_utils.iri_to_obo_id(iri) or iri.strip()
-  return None
 
 
 def normalize_relation_type(raw_rel: str | None) -> str:
@@ -198,7 +167,7 @@ def normalize_relation_type(raw_rel: str | None) -> str:
     return "subClassOf"
   if "bfo_0000050" in lower or lower == "part_of":
     return "part_of"
-  for canonical, tokens in _RELATION_SUBSTRING_MATCHERS:
+  for canonical, tokens in RELATION_SUBSTRING_MATCHERS:
     if any(tok in lower for tok in tokens):
       return canonical
   return cleaned
@@ -222,7 +191,7 @@ def classify_edge_style(relation_type: str) -> dict[str, Any]:
 
 def _normalize_synonym_scope(raw_scope: Any) -> str:
   """Maps an OLS4 synonym scope string to `EXACT`, `BROAD`, `NARROW`, `RELATED`, or `""`."""
-  scope = _clean_scalar_text(raw_scope).upper()
+  scope = ols_utils.clean_scalar_text(raw_scope).upper()
   if not scope:
     return ""
   for canonical in ("EXACT", "BROAD", "NARROW"):
@@ -238,8 +207,8 @@ def _extract_synonym_xrefs(raw_xrefs: Any) -> list[str]:
   xref_list: list[str] = []
   for xr in raw_xrefs:
     if isinstance(xr, dict):
-      db = _clean_scalar_text(xr.get("database"))
-      xid = _clean_scalar_text(xr.get("id"))
+      db = ols_utils.clean_scalar_text(xr.get("database"))
+      xid = ols_utils.clean_scalar_text(xr.get("id"))
       combined = f"{db}:{xid}".strip(":")
       if combined:
         xref_list.append(combined)
@@ -259,7 +228,7 @@ def extract_synonyms(term_obj: dict[str, Any]) -> list[dict[str, Any]]:
     for syn in obo_synonyms:
       if not isinstance(syn, dict):
         continue
-      name = _clean_scalar_text(syn.get("name"))
+      name = ols_utils.clean_scalar_text(syn.get("name"))
       if not name:
         continue
       scope = _normalize_synonym_scope(syn.get("scope"))
@@ -279,7 +248,7 @@ def extract_synonyms(term_obj: dict[str, Any]) -> list[dict[str, Any]]:
   plain_synonyms = term_obj.get("synonyms")
   if isinstance(plain_synonyms, list):
     for syn_str in plain_synonyms:
-      name = _clean_scalar_text(syn_str)
+      name = ols_utils.clean_scalar_text(syn_str)
       if not name:
         continue
       lower_name = name.lower()
@@ -307,42 +276,36 @@ def extract_xrefs(term_obj: dict[str, Any]) -> list[dict[str, Any]]:
   for item in raw_xrefs:
     if not isinstance(item, dict):
       continue
-    database = _clean_scalar_text(item.get("database"))
-    xid = _clean_scalar_text(item.get("id"))
+    database = ols_utils.clean_scalar_text(item.get("database"))
+    xid = ols_utils.clean_scalar_text(item.get("id"))
     if not database and not xid:
       continue
-    url = _clean_scalar_text(item.get("url"))
+    url = ols_utils.clean_scalar_text(item.get("url"))
     if not url and database.upper() in EXTERNAL_DB_URL_TEMPLATES and xid:
-      url = EXTERNAL_DB_URL_TEMPLATES[database.upper()].format(id=xid)
+      url = EXTERNAL_DB_URL_TEMPLATES[database.upper()].format(
+          id=urllib.parse.quote(xid, safe="")
+      )
     xrefs.append({
         "database": database,
         "id": xid,
-        "description": _clean_scalar_text(item.get("description")),
+        "description": ols_utils.clean_scalar_text(item.get("description")),
         "url": url,
     })
   return xrefs
 
 
-def _clean_text_list(val: Any) -> list[str]:
-  """Normalizes a scalar or list of scalars into a list of non-empty stripped strings."""
-  if isinstance(val, list):
-    return [t for item in val if (t := _clean_scalar_text(item))]
-  text = _clean_scalar_text(val)
-  return [text] if text else []
-
-
 def _extract_definition(term_obj: dict[str, Any]) -> str:
   """Extracts the primary text definition from an OLS4 term object."""
-  desc_texts = _clean_text_list(term_obj.get("description"))
-  if desc_texts:
-    return desc_texts[0]
+  desc_text = ols_utils.first_scalar_text(term_obj.get("description"))
+  if desc_text:
+    return desc_text
   obo_def = term_obj.get("obo_definition_citation")
   if not isinstance(obo_def, list):
     return ""
   for item in obo_def:
     if not isinstance(item, dict):
       continue
-    text = _clean_scalar_text(item.get("definition"))
+    text = ols_utils.clean_scalar_text(item.get("definition"))
     if text:
       return text
   return ""
@@ -353,7 +316,7 @@ def _extract_annotation_list(term_obj: dict[str, Any], field: str) -> list[str]:
   ann = term_obj.get("annotation")
   if not isinstance(ann, dict):
     return []
-  return _clean_text_list(ann.get(field))
+  return ols_utils.clean_text_list(ann.get(field))
 
 
 def _merge_node_record(
@@ -372,7 +335,7 @@ def _merge_node_record(
 
   raw_subset = raw.get("in_subset")
   if isinstance(raw_subset, list):
-    subsets = _clean_text_list(raw_subset)
+    subsets = ols_utils.clean_text_list(raw_subset)
   elif isinstance(raw_subset, str) and raw_subset.strip():
     subsets = [raw_subset.strip()]
   else:
@@ -381,9 +344,9 @@ def _merge_node_record(
   return {
       "id": nid,
       "iri": node_iri,
-      "label": _clean_scalar_text(raw.get("label")) or prev.get("label") or nid,
+      "label": ols_utils.clean_scalar_text(raw.get("label")) or prev.get("label") or nid,
       "ontology": (
-          _clean_scalar_text(raw.get("ontology_prefix"))
+          ols_utils.clean_scalar_text(raw.get("ontology_prefix"))
           or prev.get("ontology")
           or (nid.split(":", 1)[0].upper() if ":" in nid else "")
       ),
@@ -394,7 +357,7 @@ def _merge_node_record(
           bool(raw.get("is_obsolete", False)) or bool(prev.get("is_obsolete", False))
       ),
       "term_replaced_by": (
-          _clean_scalar_text(raw.get("term_replaced_by"))
+          ols_utils.clean_scalar_text(raw.get("term_replaced_by"))
           or prev.get("term_replaced_by")
       ),
       "consider": (
@@ -411,28 +374,189 @@ def _merge_node_record(
   }
 
 
-def _add_parent_edges(
-    child_id: str | None,
+def _dict_items(raw: Any) -> list[dict[str, Any]]:
+  """Returns dict-only entries from a JSON array, or an empty list."""
+  return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
+def _extract_relation_items(
+    relations: dict[str, Any], term_data: dict[str, Any], key: str
+) -> list[dict[str, Any]]:
+  """Extracts dict items for a relation list from `relations` or top-level `term_data`."""
+  return _dict_items(relations.get(key) or term_data.get(key))
+
+
+def _register_node(
+    nodes_by_id: dict[str, dict[str, Any]],
+    iri_to_id: dict[str, str],
+    raw: dict[str, Any],
+    is_target: bool = False,
+) -> str | None:
+  """Registers and merges a node record into `nodes_by_id` and `iri_to_id`."""
+  nid = canonical_node_id(raw)
+  if not nid:
+    return None
+  record = _merge_node_record(nid, raw, nodes_by_id.get(nid), is_target)
+  iri_to_id[record["iri"]] = nid
+  iri_to_id[nid] = nid
+  nodes_by_id[nid] = record
+  return nid
+
+
+def _collect_hierarchy_nodes(
+    term_data: dict[str, Any],
+    relations: dict[str, Any],
+    graph_block: Any,
+    lineage_records: list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+  """Collects and merges all node records referenced across term, graph, and lineage blocks."""
+  nodes_by_id: dict[str, dict[str, Any]] = {}
+  iri_to_id: dict[str, str] = {}
+
+  _register_node(nodes_by_id, iri_to_id, term_data, is_target=True)
+  for rel_key in ols_utils.TERM_LIST_RELATIONS:
+    for item in _extract_relation_items(relations, term_data, rel_key):
+      _register_node(nodes_by_id, iri_to_id, item)
+
+  if isinstance(graph_block, dict):
+    for gnode in _dict_items(graph_block.get("nodes")):
+      _register_node(nodes_by_id, iri_to_id, gnode)
+
+  for rec in lineage_records:
+    _register_node(nodes_by_id, iri_to_id, rec)
+    for key in ("parents", "hierarchicalParents"):
+      for item in _dict_items(rec.get(key)):
+        _register_node(nodes_by_id, iri_to_id, item)
+
+  return nodes_by_id, iri_to_id
+
+
+def _add_edge(
+    nodes_by_id: dict[str, dict[str, Any]],
+    edges_by_key: dict[tuple[str, str, str], dict[str, Any]],
+    edge_pairs: set[tuple[str, str]],
+    src_id: str | None,
+    tgt_id: str | None,
+    raw_type: Any,
+) -> None:
+  """Records a normalized semantic edge, letting typed edges supersede untyped placeholders."""
+  if not src_id or not tgt_id or src_id == tgt_id:
+    return
+  if src_id not in nodes_by_id or tgt_id not in nodes_by_id:
+    return
+  rel_type = normalize_relation_type(raw_type)
+  # An untyped hierarchical link adds nothing if a typed edge already exists;
+  # conversely, drop an earlier untyped placeholder once a typed edge arrives.
+  if rel_type == "hierarchical" and (src_id, tgt_id) in edge_pairs:
+    return
+  if rel_type != "hierarchical":
+    edges_by_key.pop((src_id, tgt_id, "hierarchical"), None)
+  key = (src_id, tgt_id, rel_type)
+  if key in edges_by_key:
+    return
+  style_meta = classify_edge_style(rel_type)
+  edge_pairs.add((src_id, tgt_id))
+  edges_by_key[key] = {
+      "id": f"{src_id}->{tgt_id}:{rel_type}",
+      "source": src_id,
+      "target": tgt_id,
+      "type": rel_type,
+      "label": style_meta["display_label"],
+      "is_hierarchical": style_meta["is_hierarchical"],
+      "on_root_path": False,
+      "style": {
+          "stroke": style_meta["stroke"],
+          "color": style_meta["color"],
+          "pattern": style_meta["pattern"],
+          "dasharray": style_meta["dasharray"],
+          "category": style_meta["category"],
+      },
+  }
+
+
+def _add_paired_relation_edges(
     isa_items: list[dict[str, Any]],
     hier_items: list[dict[str, Any]],
-    add_edge: Any,
+    emit_edge: Callable[[str, Any], None],
 ) -> None:
-  """Wires `parents` (`subClassOf`) and `hierarchicalParents` edges into `child_id`."""
-  direct_parent_ids: set[str] = set()
+  """Wires direct is-a items followed by hierarchical items without untyped overwrites."""
+  direct_ids: set[str] = set()
   for item in isa_items:
-    pid = canonical_node_id(item)
-    if pid:
-      direct_parent_ids.add(pid)
-      add_edge(pid, child_id, item.get("relation_type") or "subClassOf")
+    other_id = canonical_node_id(item)
+    if other_id:
+      direct_ids.add(other_id)
+      emit_edge(other_id, item.get("relation_type") or "subClassOf")
 
-  # OLS4 `/hierarchicalParents` mixes is-a and other hierarchical properties
-  # without naming which one; type from item, else is-a list, else "hierarchical".
+  # OLS4 `/hierarchicalParents` and `/hierarchicalChildren` mix is-a and other
+  # hierarchical properties without naming which one; type from item, else
+  # is-a list, else None ("hierarchical").
   for item in hier_items:
-    hpid = canonical_node_id(item)
+    other_id = canonical_node_id(item)
+    if not other_id:
+      continue
     rel_type = item.get("relation_type") or (
-        "subClassOf" if hpid in direct_parent_ids else None
+        "subClassOf" if other_id in direct_ids else None
     )
-    add_edge(hpid, child_id, rel_type)
+    emit_edge(other_id, rel_type)
+
+
+def _wire_hierarchy_edges(
+    target_id: str,
+    term_data: dict[str, Any],
+    relations: dict[str, Any],
+    graph_block: Any,
+    lineage_records: list[dict[str, Any]],
+    nodes_by_id: dict[str, dict[str, Any]],
+    iri_to_id: dict[str, str],
+) -> dict[tuple[str, str, str], dict[str, Any]]:
+  """Wires semantic edges from `/graph`, direct/hierarchical lists, and lineage records."""
+  edges_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+  edge_pairs: set[tuple[str, str]] = set()
+
+  def resolve_id(raw: str) -> str | None:
+    return (iri_to_id.get(raw) or canonical_node_id(raw)) if raw else None
+
+  # 1. `/graph` edges. OLS4 serializes them subject -> object (child -> parent
+  # for subClassOf / part_of). Reverse them for top-down display, except for
+  # relations that already point whole -> part (e.g. has_part).
+  if isinstance(graph_block, dict):
+    for gedge in _dict_items(graph_block.get("edges")):
+      raw_label = gedge.get("label") or gedge.get("uri")
+      if not raw_label:
+        continue
+      sid = resolve_id(str(gedge.get("source") or ""))
+      tid = resolve_id(str(gedge.get("target") or ""))
+      label_key = str(raw_label).strip().lower().replace(" ", "_")
+      uri_key = str(gedge.get("uri") or "").rsplit("/", 1)[-1].lower()
+      if label_key in INVERSE_GRAPH_RELATIONS or uri_key in INVERSE_GRAPH_RELATIONS:
+        _add_edge(nodes_by_id, edges_by_key, edge_pairs, sid, tid, str(raw_label))
+      else:
+        _add_edge(nodes_by_id, edges_by_key, edge_pairs, tid, sid, str(raw_label))
+
+  # 2. `/parents`, `/children`, `/hierarchicalParents`, `/hierarchicalChildren`.
+  _add_paired_relation_edges(
+      _extract_relation_items(relations, term_data, "parents"),
+      _extract_relation_items(relations, term_data, "hierarchicalParents"),
+      lambda pid, rel: _add_edge(nodes_by_id, edges_by_key, edge_pairs, pid, target_id, rel),
+  )
+  _add_paired_relation_edges(
+      _extract_relation_items(relations, term_data, "children"),
+      _extract_relation_items(relations, term_data, "hierarchicalChildren"),
+      lambda cid, rel: _add_edge(nodes_by_id, edges_by_key, edge_pairs, target_id, cid, rel),
+  )
+
+  # 3. Lineage records (`get_term.py --lineage`): each ancestor's own parents.
+  for rec in lineage_records:
+    child_id = resolve_id(str(rec.get("iri") or "")) or canonical_node_id(rec)
+    if not child_id:
+      continue
+    _add_paired_relation_edges(
+        _dict_items(rec.get("parents")),
+        _dict_items(rec.get("hierarchicalParents")),
+        lambda pid, rel, c=child_id: _add_edge(nodes_by_id, edges_by_key, edge_pairs, pid, c, rel),
+    )
+
+  return edges_by_key
 
 
 def _prune_to_connected_component(
@@ -606,6 +730,122 @@ def _build_hierarchy_forest(
   return trees
 
 
+def _build_adjacency_maps(
+    nodes_by_id: dict[str, dict[str, Any]],
+    edges_by_key: dict[tuple[str, str, str], dict[str, Any]],
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+  """Builds deterministically sorted `incoming_map` and `outgoing_map` adjacency lists."""
+  incoming_sets: dict[str, set[str]] = {nid: set() for nid in nodes_by_id}
+  outgoing_sets: dict[str, set[str]] = {nid: set() for nid in nodes_by_id}
+  for src, tgt, _ in edges_by_key:
+    outgoing_sets[src].add(tgt)
+    incoming_sets[tgt].add(src)
+  incoming_map = {nid: sorted(s) for nid, s in incoming_sets.items()}
+  outgoing_map = {nid: sorted(s) for nid, s in outgoing_sets.items()}
+  return incoming_map, outgoing_map
+
+
+def _trace_root_paths(
+    top_ids: list[str],
+    target_id: str,
+    nodes_by_id: dict[str, dict[str, Any]],
+    edges_by_key: dict[tuple[str, str, str], dict[str, Any]],
+    outgoing_map: dict[str, list[str]],
+    visited_up: set[str],
+) -> list[list[str]]:
+  """Finds shortest paths from top-level nodes to `target_id` and marks nodes/edges on them."""
+  root_paths: list[list[str]] = []
+  root_path_nodes: set[str] = {target_id}
+  root_path_pairs: set[tuple[str, str]] = set()
+  for rid in top_ids:
+    found_path = _find_shortest_path(rid, target_id, outgoing_map, visited_up)
+    if not found_path:
+      continue
+    root_paths.append(found_path)
+    root_path_nodes.update(found_path)
+    root_path_pairs.update(pairwise(found_path))
+
+  for nid in root_path_nodes:
+    nodes_by_id[nid]["on_root_path"] = True
+  for edge in edges_by_key.values():
+    if (edge["source"], edge["target"]) in root_path_pairs:
+      edge["on_root_path"] = True
+  return root_paths
+
+
+def _build_input_summary(
+    *,
+    term_data: dict[str, Any],
+    relations: dict[str, Any],
+    graph_block: Any,
+    target_id: str,
+    target_iri: str,
+    ontology_slug: str,
+    ontology_prefix: str,
+) -> dict[str, Any]:
+  """Builds the `input_summary` block for the hierarchy payload."""
+  raw_relation_counts: dict[str, int] = {}
+  for rel_k in ols_utils.TERM_LIST_RELATIONS:
+    rel_arr = relations.get(rel_k) or term_data.get(rel_k)
+    if isinstance(rel_arr, list):
+      raw_relation_counts[rel_k] = len(rel_arr)
+  if isinstance(graph_block, dict):
+    g_nodes = graph_block.get("nodes")
+    g_edges = graph_block.get("edges")
+    raw_relation_counts["graph_nodes"] = len(g_nodes) if isinstance(g_nodes, list) else 0
+    raw_relation_counts["graph_edges"] = len(g_edges) if isinstance(g_edges, list) else 0
+
+  try:
+    double_encoded = ols_utils.double_encode_iri(target_iri)
+  except ValueError:
+    double_encoded = ""
+
+  raw_syns = term_data.get("synonyms")
+  raw_obo_syns = term_data.get("obo_synonym")
+  raw_xrefs = term_data.get("obo_xref")
+  base_api_url = str(ols_utils.BASE_URL).strip().rstrip("/")
+
+  return {
+      "obo_id": target_id,
+      "iri": target_iri,
+      "double_encoded_iri": double_encoded,
+      "ontology": ontology_slug,
+      "ontology_prefix": ontology_prefix,
+      "api_endpoint": f"{base_api_url}/ontologies/{ontology_slug}/terms/{double_encoded}",
+      "raw_synonym_count": (
+          (len(raw_syns) if isinstance(raw_syns, list) else 0)
+          + (len(raw_obo_syns) if isinstance(raw_obo_syns, list) else 0)
+      ),
+      "raw_xref_count": len(raw_xrefs) if isinstance(raw_xrefs, list) else 0,
+      "raw_relation_counts": raw_relation_counts,
+  }
+
+
+def _build_processing_summary(
+    *,
+    target_node: dict[str, Any],
+    nodes_list: list[dict[str, Any]],
+    edges_list: list[dict[str, Any]],
+    root_paths: list[list[str]],
+    unconnected_ids: list[str],
+    relation_counts: dict[str, int],
+) -> dict[str, Any]:
+  """Builds the `processing_summary` block for the hierarchy payload."""
+  depths = [n["depth"] for n in nodes_list]
+  return {
+      "normalized_nodes": len(nodes_list),
+      "deduplicated_edges": len(edges_list),
+      "min_depth": min(depths),
+      "max_depth": max(depths),
+      "depth_span": (max(depths) - min(depths)) + 1,
+      "shortest_root_paths": len(root_paths),
+      "unconnected_nodes": len(unconnected_ids),
+      "scoped_synonyms": len(target_node["synonyms"]),
+      "resolved_xrefs": len(target_node["xrefs"]),
+      "relation_breakdown": relation_counts,
+  }
+
+
 def build_hierarchy_payload(
     term_data: dict[str, Any],
     title: str | None = None,
@@ -627,7 +867,7 @@ def build_hierarchy_payload(
     raise ValueError(
         "Term payload has no identifier (obo_id, short_form, or iri)."
     )
-  target_label = _clean_scalar_text(term_data.get("label")) or target_id
+  target_label = ols_utils.clean_scalar_text(term_data.get("label")) or target_id
   target_iri = str(term_data.get("iri") or _safe_obo_iri(target_id))
   ontology_slug = str(
       term_data.get("ontology_name")
@@ -638,296 +878,88 @@ def build_hierarchy_payload(
       or (target_id.split(":", 1)[0].upper() if ":" in target_id else ontology_slug.upper())
   )
 
-  nodes_by_id: dict[str, dict[str, Any]] = {}
-  iri_to_id: dict[str, str] = {}
-
-  def register_node(raw: dict[str, Any], is_target: bool = False) -> str | None:
-    nid = canonical_node_id(raw)
-    if not nid:
-      return None
-    record = _merge_node_record(nid, raw, nodes_by_id.get(nid), is_target)
-    iri_to_id[record["iri"]] = nid
-    iri_to_id[nid] = nid
-    nodes_by_id[nid] = record
-    return nid
-
-  register_node(term_data, is_target=True)
-
-  relations = term_data.get("relations")
-  if not isinstance(relations, dict):
-    relations = {}
-
-  def rel_list(key: str) -> list[dict[str, Any]]:
-    items = relations.get(key) or term_data.get(key) or []
-    return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
-
-  for rel_key in ols_utils.TERM_LIST_RELATIONS:
-    for item in rel_list(rel_key):
-      register_node(item)
-
+  raw_relations = term_data.get("relations")
+  relations = raw_relations if isinstance(raw_relations, dict) else {}
   graph_block = relations.get("graph") or term_data.get("graph")
-  if isinstance(graph_block, dict):
-    raw_graph_nodes = graph_block.get("nodes")
-    if isinstance(raw_graph_nodes, list):
-      for gnode in raw_graph_nodes:
-        if isinstance(gnode, dict):
-          register_node(gnode)
+  lineage_records = _dict_items(relations.get("lineage"))
 
-  raw_lineage = relations.get("lineage")
-  lineage_records = (
-      [rec for rec in raw_lineage if isinstance(rec, dict)]
-      if isinstance(raw_lineage, list)
-      else []
+  nodes_by_id, iri_to_id = _collect_hierarchy_nodes(
+      term_data, relations, graph_block, lineage_records
   )
-  for rec in lineage_records:
-    register_node(rec)
-    for key in ("parents", "hierarchicalParents"):
-      items = rec.get(key)
-      if not isinstance(items, list):
-        continue
-      for item in items:
-        if isinstance(item, dict):
-          register_node(item)
-
-  edges_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
-  edge_pairs: set[tuple[str, str]] = set()
-
-  def resolve_id(raw: str) -> str | None:
-    if not raw:
-      return None
-    return iri_to_id.get(raw) or canonical_node_id(raw)
-
-  def add_edge(src_id: str | None, tgt_id: str | None, raw_type: str | None) -> None:
-    if not src_id or not tgt_id or src_id == tgt_id:
-      return
-    if src_id not in nodes_by_id or tgt_id not in nodes_by_id:
-      return
-    rel_type = normalize_relation_type(raw_type)
-    # An untyped hierarchical link adds nothing if a typed edge already exists;
-    # conversely, drop an earlier untyped placeholder once a typed edge arrives.
-    if rel_type == "hierarchical" and (src_id, tgt_id) in edge_pairs:
-      return
-    if rel_type != "hierarchical":
-      edges_by_key.pop((src_id, tgt_id, "hierarchical"), None)
-    style_meta = classify_edge_style(rel_type)
-    key = (src_id, tgt_id, rel_type)
-    if key not in edges_by_key:
-      edge_pairs.add((src_id, tgt_id))
-      edges_by_key[key] = {
-          "id": f"{src_id}->{tgt_id}:{rel_type}",
-          "source": src_id,
-          "target": tgt_id,
-          "type": rel_type,
-          "label": style_meta["display_label"],
-          "is_hierarchical": style_meta["is_hierarchical"],
-          "on_root_path": False,
-          "style": {
-              "stroke": style_meta["stroke"],
-              "color": style_meta["color"],
-              "pattern": style_meta["pattern"],
-              "dasharray": style_meta["dasharray"],
-              "category": style_meta["category"],
-          },
-      }
-
-  # 1. `/graph` edges. OLS4 serializes them subject -> object (child -> parent
-  # for subClassOf / part_of). Reverse them for top-down display, except for
-  # relations that already point whole -> part (e.g. has_part).
-  if isinstance(graph_block, dict):
-    raw_graph_edges = graph_block.get("edges")
-    if isinstance(raw_graph_edges, list):
-      for gedge in raw_graph_edges:
-        if not isinstance(gedge, dict):
-          continue
-        raw_label = gedge.get("label") or gedge.get("uri")
-        if not raw_label:
-          continue
-        sid = resolve_id(str(gedge.get("source") or ""))
-        tid = resolve_id(str(gedge.get("target") or ""))
-        label_key = str(raw_label).strip().lower().replace(" ", "_")
-        uri_key = str(gedge.get("uri") or "").rsplit("/", 1)[-1].lower()
-        if label_key in INVERSE_GRAPH_RELATIONS or uri_key in INVERSE_GRAPH_RELATIONS:
-          add_edge(sid, tid, str(raw_label))
-        else:
-          add_edge(tid, sid, str(raw_label))
-
-  # 2. `/parents`, `/children`, `/hierarchicalParents`, `/hierarchicalChildren`.
-  _add_parent_edges(
-      target_id, rel_list("parents"), rel_list("hierarchicalParents"), add_edge
+  edges_by_key = _wire_hierarchy_edges(
+      target_id, term_data, relations, graph_block, lineage_records, nodes_by_id, iri_to_id
   )
-
-  direct_child_ids: set[str] = set()
-  for c_item in rel_list("children"):
-    cid = canonical_node_id(c_item)
-    if cid:
-      direct_child_ids.add(cid)
-      add_edge(target_id, cid, c_item.get("relation_type") or "subClassOf")
-
-  for hc_item in rel_list("hierarchicalChildren"):
-    hcid = canonical_node_id(hc_item)
-    rel_t = hc_item.get("relation_type") or (
-        "subClassOf" if hcid in direct_child_ids else None
-    )
-    add_edge(target_id, hcid, rel_t)
-
-  # 3. Lineage records (`get_term.py --lineage`): each ancestor's own parents.
-  for rec in lineage_records:
-    child_id = resolve_id(str(rec.get("iri") or "")) or canonical_node_id(rec)
-    rec_parents = rec.get("parents")
-    rec_hparents = rec.get("hierarchicalParents")
-    _add_parent_edges(
-        child_id,
-        [p for p in rec_parents if isinstance(p, dict)] if isinstance(rec_parents, list) else [],
-        [hp for hp in rec_hparents if isinstance(hp, dict)] if isinstance(rec_hparents, list) else [],
-        add_edge,
-    )
-
-  # Keep only the undirected connected component of `target_id`. Terms or
-  # islands unreachable from `target_id` are dropped and reported as unconnected.
   edges_by_key, unconnected_ids = _prune_to_connected_component(
       nodes_by_id, edges_by_key, target_id
   )
 
-  incoming_map: dict[str, list[str]] = {nid: [] for nid in nodes_by_id}
-  outgoing_map: dict[str, list[str]] = {nid: [] for nid in nodes_by_id}
-  for src, tgt, _ in edges_by_key:
-    outgoing_map[src].append(tgt)
-    incoming_map[tgt].append(src)
-  for nid in nodes_by_id:
-    outgoing_map[nid] = sorted(set(outgoing_map[nid]))
-    incoming_map[nid] = sorted(set(incoming_map[nid]))
-
+  incoming_map, outgoing_map = _build_adjacency_maps(nodes_by_id, edges_by_key)
   visited_up = _compute_relative_depths(
       nodes_by_id, incoming_map, outgoing_map, target_id
   )
 
   # Top-level nodes of this subgraph: no incoming edge. The `is_root` flag is
   # left exactly as reported by OLS4 (ontology roots only).
-  top_ids = sorted(nid for nid in nodes_by_id if not incoming_map[nid])
-  if not top_ids:
-    # Fully cyclic subgraph: start traversal from the target term.
-    top_ids = [target_id]
+  top_ids = sorted(nid for nid in nodes_by_id if not incoming_map[nid]) or [target_id]
+  root_paths = _trace_root_paths(
+      top_ids, target_id, nodes_by_id, edges_by_key, outgoing_map, visited_up
+  )
 
-  root_paths: list[list[str]] = []
-  root_path_nodes: set[str] = {target_id}
-  root_path_pairs: set[tuple[str, str]] = set()
-  for rid in top_ids:
-    found_path = _find_shortest_path(rid, target_id, outgoing_map, visited_up)
-    if not found_path:
-      continue
-    root_paths.append(found_path)
-    root_path_nodes.update(found_path)
-    for idx in range(len(found_path) - 1):
-      root_path_pairs.add((found_path[idx], found_path[idx + 1]))
-
-  for nid in root_path_nodes:
-    nodes_by_id[nid]["on_root_path"] = True
-
-  for edge in edges_by_key.values():
-    if (edge["source"], edge["target"]) in root_path_pairs:
-      edge["on_root_path"] = True
-
+  edges_list = sorted(
+      edges_by_key.values(), key=lambda e: (e["source"], e["target"], e["type"])
+  )
   edge_type_lookup: dict[tuple[str, str], str] = {}
-  for src, tgt, rtype in edges_by_key:
-    if (src, tgt) not in edge_type_lookup or rtype == "subClassOf":
-      edge_type_lookup[(src, tgt)] = rtype
+  for edge in edges_list:
+    pair = (edge["source"], edge["target"])
+    if pair not in edge_type_lookup or edge["type"] == "subClassOf":
+      edge_type_lookup[pair] = edge["type"]
 
   trees = _build_hierarchy_forest(
       top_ids, nodes_by_id, outgoing_map, edge_type_lookup
   )
-
   for nid, meta in nodes_by_id.items():
     meta["parents"] = [
-        {
-            "id": pid,
-            "label": nodes_by_id[pid]["label"],
-            "relation": edge_type_lookup[(pid, nid)],
-        }
+        {"id": pid, "label": nodes_by_id[pid]["label"], "relation": edge_type_lookup[(pid, nid)]}
         for pid in incoming_map[nid]
     ]
     meta["children"] = [
-        {
-            "id": cid,
-            "label": nodes_by_id[cid]["label"],
-            "relation": edge_type_lookup[(nid, cid)],
-        }
+        {"id": cid, "label": nodes_by_id[cid]["label"], "relation": edge_type_lookup[(nid, cid)]}
         for cid in outgoing_map[nid]
     ]
 
   target_node = nodes_by_id[target_id]
-  relation_counts = dict(Counter(edge["type"] for edge in edges_by_key.values()))
-
+  relation_counts = dict(Counter(edge["type"] for edge in edges_list))
   nodes_list = sorted(
       nodes_by_id.values(), key=lambda x: (x["depth"], x["label"].lower(), x["id"])
   )
-  edges_list = sorted(
-      edges_by_key.values(), key=lambda e: (e["source"], e["target"], e["type"])
+  input_summary = _build_input_summary(
+      term_data=term_data,
+      relations=relations,
+      graph_block=graph_block,
+      target_id=target_id,
+      target_iri=target_iri,
+      ontology_slug=ontology_slug,
+      ontology_prefix=ontology_prefix,
+  )
+  processing_summary = _build_processing_summary(
+      target_node=target_node,
+      nodes_list=nodes_list,
+      edges_list=edges_list,
+      root_paths=root_paths,
+      unconnected_ids=unconnected_ids,
+      relation_counts=relation_counts,
   )
 
-  ancestor_count = sum(1 for n in nodes_list if n["depth"] < 0)
-  descendant_count = sum(1 for n in nodes_list if n["depth"] > 0)
-
-  dashboard_title = (
-      title
-      or f"EMBL-EBI OLS Hierarchy Explorer: {target_label} ({target_id})"
-  )
-
-  raw_relation_counts: dict[str, int] = {}
-  for rel_k in ols_utils.TERM_LIST_RELATIONS:
-    rel_arr = relations.get(rel_k) or term_data.get(rel_k)
-    if isinstance(rel_arr, list):
-      raw_relation_counts[rel_k] = len(rel_arr)
-  if isinstance(graph_block, dict):
-    g_nodes = graph_block.get("nodes")
-    g_edges = graph_block.get("edges")
-    raw_relation_counts["graph_nodes"] = len(g_nodes) if isinstance(g_nodes, list) else 0
-    raw_relation_counts["graph_edges"] = len(g_edges) if isinstance(g_edges, list) else 0
-
-  depths = [n["depth"] for n in nodes_list]
-  try:
-    double_encoded = ols_utils.double_encode_iri(target_iri)
-  except ValueError:
-    double_encoded = ""
-
-  raw_syns = term_data.get("synonyms")
-  raw_obo_syns = term_data.get("obo_synonym")
-  raw_xrefs = term_data.get("obo_xref")
   raw_defining = term_data.get("is_defining_ontology")
   is_defining = raw_defining if isinstance(raw_defining, bool) else None
   provenance = ols_utils.provenance_metadata()
 
-  base_api_url = str(ols_utils.BASE_URL).strip().rstrip("/")
-
   return {
-      "title": dashboard_title,
+      "title": title or f"EMBL-EBI OLS Hierarchy Explorer: {target_label} ({target_id})",
       "source": "live",
       "generated_at": provenance["generated_at"],
-      "input_summary": {
-          "obo_id": target_id,
-          "iri": target_iri,
-          "double_encoded_iri": double_encoded,
-          "ontology": ontology_slug,
-          "ontology_prefix": ontology_prefix,
-          "api_endpoint": f"{base_api_url}/ontologies/{ontology_slug}/terms/{double_encoded}",
-          "raw_synonym_count": (
-              (len(raw_syns) if isinstance(raw_syns, list) else 0)
-              + (len(raw_obo_syns) if isinstance(raw_obo_syns, list) else 0)
-          ),
-          "raw_xref_count": len(raw_xrefs) if isinstance(raw_xrefs, list) else 0,
-          "raw_relation_counts": raw_relation_counts,
-      },
-      "processing_summary": {
-          "normalized_nodes": len(nodes_list),
-          "deduplicated_edges": len(edges_list),
-          "min_depth": min(depths),
-          "max_depth": max(depths),
-          "depth_span": (max(depths) - min(depths)) + 1,
-          "shortest_root_paths": len(root_paths),
-          "unconnected_nodes": len(unconnected_ids),
-          "scoped_synonyms": len(target_node["synonyms"]),
-          "resolved_xrefs": len(target_node["xrefs"]),
-          "relation_breakdown": relation_counts,
-      },
+      "input_summary": input_summary,
+      "processing_summary": processing_summary,
       "target_term": {
           "id": target_id,
           "iri": target_iri,
@@ -955,8 +987,8 @@ def build_hierarchy_payload(
       "metrics": {
           "node_count": len(nodes_list),
           "edge_count": len(edges_list),
-          "ancestor_count": ancestor_count,
-          "descendant_count": descendant_count,
+          "ancestor_count": sum(1 for n in nodes_list if n["depth"] < 0),
+          "descendant_count": sum(1 for n in nodes_list if n["depth"] > 0),
           "direct_parent_count": len(target_node["parents"]),
           "direct_child_count": len(target_node["children"]),
           "relation_counts": relation_counts,

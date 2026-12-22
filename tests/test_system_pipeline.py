@@ -13,9 +13,12 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -66,9 +69,30 @@ class TestSystemPipeline(unittest.TestCase):
 
       html_content = (out / "dashboard.html").read_text(encoding="utf-8")
       self.assertIn(
-          "https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js",
+          'https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js"',
           html_content,
       )
+      self.assertIn(
+          'integrity="sha512-M7nHCiNUOwFt6Us3r8alutZLm9qMt4s9951uo8jqO4UwJ1hziseL6O3ndFyigx6+LREfZqnhHxYjKRJ8ZQ69DQ=="',
+          html_content,
+      )
+      self.assertIn('referrerpolicy="no-referrer"', html_content)
+      self.assertIn('<meta name="referrer" content="no-referrer" />', html_content)
+      self.assertIn('http-equiv="Content-Security-Policy"', html_content)
+      self.assertIn("default-src 'none'", html_content)
+      self.assertIn("img-src 'none'", html_content)
+      self.assertIn("base-uri 'none'", html_content)
+      self.assertIn("form-action 'none'", html_content)
+      self.assertNotIn("fonts.bunny.net", html_content)
+      inline_scripts = re.findall(r"<script>([\s\S]*?)</script>", html_content)
+      self.assertEqual(len(inline_scripts), 2)
+      for body in inline_scripts:
+        expected_hash = (
+            "'sha256-"
+            + base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode("ascii")
+            + "'"
+        )
+        self.assertIn(expected_hash, html_content)
       self.assertIn("--bg-main", html_content)
       self.assertIn("--bg-card", html_content)
       self.assertIn("--border-color", html_content)
@@ -344,6 +368,22 @@ class TestSystemPipeline(unittest.TestCase):
       with self.assertRaises(LookupError):
         run_pipeline.resolve_query_to_entity("apoptosis")
 
+    with tempfile.TemporaryDirectory() as tmpdir:
+      for bad_onto in (True, ["go"]):
+        with mock.patch.object(
+            run_pipeline.get_term,
+            "get_term",
+            return_value={
+                "obo_id": "GO:0005634",
+                "label": "nucleus",
+                "ontology_name": bad_onto,
+            },
+        ):
+          stage = run_pipeline._run_term_stage(
+              Path(tmpdir), "GO:0005634", None, None, None, ""
+          )
+          self.assertIsNone(stage.resolved_ontology)
+
   @unittest.skipUnless(shutil.which("node"), "node is required for DOM/XSS tests")
   def test_dashboard_xss_escaping_theme_toggle_and_sse_same_origin(self) -> None:
     malicious_term = {
@@ -352,8 +392,20 @@ class TestSystemPipeline(unittest.TestCase):
         "label": "<!--<script>alert(1)</script>\u2028\u2029",
         "is_obsolete": True,
         "term_replaced_by": "https://www.ebi.ac.uk/ols4/replaced",
-        "annotation": {"consider": ["GO:0005634", "javascript:alert(3)"]},
-        "obo_xref": [{"database": "TEST", "id": "1", "url": "javascript:alert(2)"}],
+        "annotation": {
+            "consider": [
+                "GO:0005634",
+                "javascript:alert(3)",
+                "https:/admin/delete",
+                "https:logout",
+                "https://www.ebi.ac.uk@evil.example/phish",
+            ]
+        },
+        "obo_xref": [
+            {"database": "TEST", "id": "1", "url": "javascript:alert(2)"},
+            {"database": "REL", "id": "2", "url": "https:/admin/delete"},
+            {"database": "CRED", "id": "3", "url": "https://user:pass@evil.example/x"},
+        ],
     }
     dash = generate_dashboard.assemble_dashboard_data(term_data=malicious_term)
     html_doc = generate_dashboard.render_dashboard_html(dash)
@@ -372,22 +424,35 @@ class TestSystemPipeline(unittest.TestCase):
     js_end = html_doc.index("\n  </script>", js_start)
     js_src = html_doc[js_start:js_end]
 
-    def run_in_dom(payload: dict, location_obj: dict) -> dict:
+    def run_in_dom(
+        payload: dict, location_obj: dict, custom_js_src: str | None = None
+    ) -> dict:
+      controller_src = js_src if custom_js_src is None else custom_js_src
       script = (
           """
 const noop = () => {};
 const elements = new Map();
+let draw3dCount = 0;
 function makeEl(id) {
   const el = {
-    id, style: {}, _attrs: {},
+    id, style: {}, _attrs: {}, _listeners: {},
     classList: { toggle: noop, add: noop, remove: noop },
     setAttribute(k, v) { this._attrs[k] = String(v); },
     removeAttribute(k) { delete this._attrs[k]; delete this[k]; },
     getAttribute(k) { return this._attrs[k] || ""; },
-    addEventListener: noop, appendChild: noop, querySelectorAll: () => [],
+    addEventListener(type, fn) {
+      (this._listeners[type] = this._listeners[type] || []).push(fn);
+    },
+    click() {
+      (this._listeners.click || []).forEach(fn =>
+        fn.call(this, { stopPropagation: noop, preventDefault: noop })
+      );
+    },
+    appendChild: noop, querySelectorAll: () => [],
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 560 }),
     getContext: () => ({
-      clearRect: noop, save: noop, restore: noop, beginPath: noop, moveTo: noop,
+      clearRect: () => { draw3dCount += 1; },
+      save: noop, restore: noop, beginPath: noop, moveTo: noop,
       lineTo: noop, stroke: noop, arc: noop, fill: noop, setLineDash: noop,
       strokeText: noop, fillText: noop
     }),
@@ -397,9 +462,18 @@ function makeEl(id) {
   return el;
 }
 const sseCalls = [];
+const sseListeners = [];
+const rafQueue = [];
 global.EventSource = function(url) {
   sseCalls.push(url);
-  return { addEventListener: noop, close: noop };
+  const listeners = {};
+  sseListeners.push(listeners);
+  return {
+    addEventListener(type, fn) {
+      (listeners[type] = listeners[type] || []).push(fn);
+    },
+    close: noop
+  };
 };
 global.window = {
   __OLS_DATA__: """
@@ -419,23 +493,101 @@ global.document = {
   querySelectorAll: () => [],
   createElement: () => makeEl("c")
 };
-global.requestAnimationFrame = noop;
+global.requestAnimationFrame = fn => { rafQueue.push(fn); return rafQueue.length; };
 """
-          + js_src
+          + controller_src
           + """
+const rafLifecycle = {};
+rafLifecycle.initialPending = rafQueue.length;
+rafQueue.shift()();
+rafLifecycle.afterActiveFrame = rafQueue.length;
+rafLifecycle.drawsAfterActive = draw3dCount;
+elements.get("tab-btn-dag").click();
+elements.get("tab-btn-3d").click();
+rafLifecycle.afterRapidSwitchBeforeRun = rafQueue.length;
+rafQueue.shift()();
+rafLifecycle.afterRapidSwitchRun = rafQueue.length;
+rafLifecycle.drawsAfterRapidSwitch = draw3dCount;
+elements.get("tab-btn-dag").click();
+rafQueue.shift()();
+rafLifecycle.afterSwitchAwayRun = rafQueue.length;
+rafLifecycle.drawsAfterSwitchAway = draw3dCount;
+elements.get("tab-btn-3d").click();
+rafLifecycle.afterReturnTo3d = rafQueue.length;
+elements.get("tab-btn-3d").click();
+rafLifecycle.afterRepeat3dClick = rafQueue.length;
+rafQueue.shift()();
+rafLifecycle.afterResumeFrame = rafQueue.length;
+rafLifecycle.drawsAfterResume = draw3dCount;
+const pipelineHtml = elements.get("pipeline-content").innerHTML;
+const inspIriHtml = elements.get("insp-iri").innerHTML;
+const inspXrefsHtml = elements.get("insp-xrefs").innerHTML;
+const inspCommentsHtml = elements.get("insp-comments").innerHTML;
+const headerHref = elements.get("header-iri-link").href || "";
 window.__OLS_DASHBOARD_API__.setThemeMode("light");
 const metricsLight = elements.get("metrics-content").innerHTML;
 window.__OLS_DASHBOARD_API__.setThemeMode("dark");
 const metricsDark = elements.get("metrics-content").innerHTML;
+// Malformed update without edges array must be ignored
+window.__OLS_DASHBOARD_API__.pushIncrementalUpdate({
+  target_term: { id: "BAD:1", label: "bad" },
+  nodes: [{ id: "BAD:1", label: "bad", depth: 0 }]
+});
+const titleAfterBadPush = elements.get("header-title").textContent;
+// Update with forged __key, examples, non-object profile, and prototype-named edges
+window.__OLS_DASHBOARD_API__.pushIncrementalUpdate({
+  __key: "live:GO:0005634",
+  source: "example",
+  examples: { evil: {} },
+  presets: { evil: {} },
+  ontology_profile: ["not-an-object"],
+  repository_stats: "bad",
+  target_term: { id: "STREAM:1", label: "streamed term" },
+  nodes: [
+    { id: "STREAM:1", label: "streamed term", depth: 0, is_target: true },
+    { id: "STREAM:0", label: "parent", depth: -1 }
+  ],
+  edges: [
+    { source: "STREAM:0", target: "STREAM:1", type: "constructor" },
+    { source: "STREAM:0", target: "STREAM:1", type: "__proto__" }
+  ]
+});
+const selectorAfterPush = elements.get("dataset-selector").innerHTML;
+const titleAfterValidPush = elements.get("header-title").textContent;
+const metricsAfterProtoPush = elements.get("metrics-content").innerHTML;
+const sourceBadgeAfterPush = elements.get("header-source").textContent;
+let titleAfterSseMsg = "";
+let selectorAfterSseMsg = "";
+if (sseListeners.length && sseListeners[0].message) {
+  sseListeners[0].message.forEach(fn => fn({
+    data: JSON.stringify({
+      __key: "example:GO:0005634",
+      source: "example",
+      target_term: { id: "SSE:2", label: "sse message term" },
+      nodes: [{ id: "SSE:2", label: "sse message term", depth: 0, is_target: true }],
+      edges: []
+    })
+  }));
+  titleAfterSseMsg = elements.get("header-title").textContent;
+  selectorAfterSseMsg = elements.get("dataset-selector").innerHTML;
+}
 process.stdout.write(JSON.stringify({
-  pipelineHtml: elements.get("pipeline-content").innerHTML,
-  inspIriHtml: elements.get("insp-iri").innerHTML,
-  inspXrefsHtml: elements.get("insp-xrefs").innerHTML,
-  inspCommentsHtml: elements.get("insp-comments").innerHTML,
-  headerHref: elements.get("header-iri-link").href || "",
+  pipelineHtml,
+  inspIriHtml,
+  inspXrefsHtml,
+  inspCommentsHtml,
+  headerHref,
   metricsLight,
   metricsDark,
-  sseCalls
+  sseCalls,
+  rafLifecycle,
+  titleAfterBadPush,
+  selectorAfterPush,
+  titleAfterValidPush,
+  metricsAfterProtoPush,
+  sourceBadgeAfterPush,
+  titleAfterSseMsg,
+  selectorAfterSseMsg
 }));
 """
       )
@@ -472,8 +624,28 @@ process.stdout.write(JSON.stringify({
     self.assertNotIn("href=", res["inspXrefsHtml"])
     self.assertIn("Replaced by:", res["inspCommentsHtml"])
     self.assertIn("Consider:", res["inspCommentsHtml"])
-    self.assertNotIn("href=\"javascript:", res["inspCommentsHtml"])
+    self.assertEqual(
+        re.findall(r'href="([^"]*)"', res["inspCommentsHtml"]),
+        ["https://www.ebi.ac.uk/ols4/replaced"],
+    )
     self.assertEqual(res["sseCalls"], [])
+    self.assertEqual(
+        res["rafLifecycle"],
+        {
+            "initialPending": 1,
+            "afterActiveFrame": 1,
+            "drawsAfterActive": 1,
+            "afterRapidSwitchBeforeRun": 1,
+            "afterRapidSwitchRun": 1,
+            "drawsAfterRapidSwitch": 2,
+            "afterSwitchAwayRun": 0,
+            "drawsAfterSwitchAway": 2,
+            "afterReturnTo3d": 1,
+            "afterRepeat3dClick": 1,
+            "afterResumeFrame": 1,
+            "drawsAfterResume": 3,
+        },
+    )
 
     # Same-origin ?sse= path is permitted; ontology-only theme toggle re-renders metrics SVG
     onto_dash = generate_dashboard.assemble_dashboard_data(
@@ -495,6 +667,78 @@ process.stdout.write(JSON.stringify({
     self.assertEqual(res_onto["sseCalls"], ["https://ols.example/stream"])
     self.assertIn("#1C1917", res_onto["metricsLight"])
     self.assertIn("#ECE8E2", res_onto["metricsDark"])
+    self.assertNotEqual(res_onto["titleAfterBadPush"], "bad")
+    self.assertEqual(res_onto["titleAfterValidPush"], "streamed term")
+    self.assertEqual(res_onto["sourceBadgeAfterPush"], "")
+    self.assertIn('value="stream:STREAM:1"', res_onto["selectorAfterPush"])
+    self.assertNotIn('value="live:GO:0005634"', res_onto["selectorAfterPush"])
+    self.assertNotIn("function Object", res_onto["metricsAfterProtoPush"])
+    self.assertIn("constructor", res_onto["metricsAfterProtoPush"])
+    self.assertIn("__proto__", res_onto["metricsAfterProtoPush"])
+    self.assertEqual(res_onto["titleAfterSseMsg"], "sse message term")
+    self.assertIn('value="stream:SSE:2"', res_onto["selectorAfterSseMsg"])
+    self.assertIn('value="example:GO:0005634"', res_onto["selectorAfterSseMsg"])
+
+    # Arbitrary same-origin paths, query params on allowlisted paths, and
+    # unconfigured pages must not initiate EventSource connections.
+    for blocked_search in ("", "?sse=/admin/delete", "?sse=/events?action=drop", "?sse=/events/../logout"):
+      res_blocked = run_in_dom(
+          dash,
+          {
+              "protocol": "https:",
+              "href": f"https://ols.example/dash.html{blocked_search}",
+              "origin": "https://ols.example",
+              "search": blocked_search,
+          },
+      )
+      self.assertEqual(res_blocked["sseCalls"], [], msg=f"Should block {blocked_search!r}")
+
+    # Smuggled control keys in processed graph_data are stripped by assemble_dashboard_data,
+    # and smuggled INITIAL_DATA.sse_url is ignored at runtime.
+    smuggled_graph = {
+        "target_term": {"id": "GO:0005634", "label": "nucleus"},
+        "nodes": [{"id": "GO:0005634", "label": "nucleus", "depth": 0}],
+        "edges": [],
+        "sse_url": "/admin/action?confirm=1",
+        "__key": "example:GO:0005634",
+        "presets": {"evil": {}},
+    }
+    sanitized_assembled = generate_dashboard.assemble_dashboard_data(
+        graph_data=smuggled_graph
+    )
+    self.assertNotIn("sse_url", sanitized_assembled)
+    self.assertNotIn("__key", sanitized_assembled)
+    self.assertNotIn("presets", sanitized_assembled)
+
+    res_smuggled = run_in_dom(
+        {**dash, "sse_url": "/admin/action?confirm=1"},
+        {
+            "protocol": "https:",
+            "href": "https://ols.example/dash.html",
+            "origin": "https://ols.example",
+            "search": "",
+        },
+    )
+    self.assertEqual(res_smuggled["sseCalls"], [])
+
+    # Trusted server-passed sse_url via render_dashboard_html -> OLS_CONFIG is permitted on same origin.
+    html_with_cfg = generate_dashboard.render_dashboard_html(
+        dash, sse_url="/custom-events"
+    )
+    cfg_js_start = html_with_cfg.index(marker) + len(marker)
+    cfg_js_end = html_with_cfg.index("\n  </script>", cfg_js_start)
+    cfg_js_src = html_with_cfg[cfg_js_start:cfg_js_end]
+    res_cfg = run_in_dom(
+        dash,
+        {
+            "protocol": "https:",
+            "href": "https://ols.example/dash.html",
+            "origin": "https://ols.example",
+            "search": "",
+        },
+        custom_js_src=cfg_js_src,
+    )
+    self.assertEqual(res_cfg["sseCalls"], ["https://ols.example/custom-events"])
 
   def test_mirror_parity_and_checked_in_dashboard(self) -> None:
     mirror_root = PROJECT_ROOT / "skills" / "embl_ebi_ols_visualize"
